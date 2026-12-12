@@ -100,58 +100,108 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 	if disabledJSON(req.StorageJSON) {
 		return out, pluginabiError("disabled", "credential disabled", 403)
 	}
+	if err := guardSession(c); err != nil {
+		return out, err
+	}
 	now := nowFunc()
-
-	summaryRaw, err := quotaCall(sender, c, quotaSummaryPath, map[string]any{"product_line": "membership"}, now)
-	if err != nil {
-		observeError(c.UID, statusOf(err))
-		if statusOf(err) == http.StatusUnauthorized {
-			return out, pluginabiError("invalid_auth", "Doubao Work sign-in has expired; sign in again", http.StatusUnauthorized)
+	read := func(path string, body any, target any) error {
+		raw, err := quotaCall(sender, c, path, body, now)
+		if err == nil {
+			var env struct {
+				Code      *int            `json:"code"`
+				ErrorCode int             `json:"error_code"`
+				Data      json.RawMessage `json:"data"`
+			}
+			if json.Unmarshal(raw, &env) != nil || env.Code == nil || *env.Code != 0 || env.ErrorCode != 0 {
+				err = classifyUpstream(200, nil, raw)
+			} else if !objectJSON(string(env.Data)) || json.Unmarshal(env.Data, target) != nil {
+				err = pluginabiError("usage_error", "invalid Doubao Work quota response", 502)
+			}
 		}
-		return out, pluginabiError("usage_error", "Doubao Work quota failed: "+err.Error(), http.StatusBadGateway)
-	}
-	var summaryEnv struct {
-		Code *int                   `json:"code"`
-		Msg  string                 `json:"msg"`
-		Data doubaoQuotaSummaryData `json:"data"`
-	}
-	if json.Unmarshal(summaryRaw, &summaryEnv) != nil || summaryEnv.Code == nil {
-		observeError(c.UID, 502)
-		return out, pluginabiError("usage_error", "Doubao Work returned an invalid quota response", http.StatusBadGateway)
-	}
-	if *summaryEnv.Code != 0 {
-		f := classifyUpstream(200, nil, summaryRaw)
-		observeError(c.UID, f.Status)
-		return out, decisionError(f)
-	}
-	// Best-effort secondary reads for gifted-plan badge and activity cards.
-	var overviewData doubaoQuotaOverviewData
-	if overviewRaw, err := quotaCall(sender, c, quotaOverviewPath, map[string]any{"product_line": "membership"}, now); err == nil {
-		var env struct {
-			Code int                     `json:"code"`
-			Data doubaoQuotaOverviewData `json:"data"`
+		if err != nil {
+			observeError(c.UID, statusOf(err))
+			accountsRuntime.Lock()
+			key := accountKey(c.UID)
+			o := accountsRuntime.byKey[key]
+			o.Stale = true
+			accountsRuntime.byKey[key] = o
+			accountsRuntime.Unlock()
+			if f, ok := err.(*upstreamFailure); ok {
+				return decisionError(f)
+			}
+			return pluginabiError("usage_error", "Doubao Work quota read failed", 502)
 		}
-		if json.Unmarshal(overviewRaw, &env) == nil && env.Code == 0 {
-			overviewData = env.Data
-		}
+		return nil
 	}
-
-	var cards []doubaoCard
-	if cardsRaw, err := quotaCall(sender, c, quotaCardsPath, map[string]any{"status_in": []int{1, 2, 3, 4}, "with_limit_status": true}, now); err == nil {
-		var env struct {
-			Code int `json:"code"`
-			Data struct {
-				Cards []doubaoCard `json:"cards"`
-			} `json:"data"`
-		}
-		if json.Unmarshal(cardsRaw, &env) == nil && env.Code == 0 {
-			cards = env.Data.Cards
-		}
+	// An unexpected response must stop subsequent requests, even on an
+	// auxiliary endpoint. Never infer that a partial read means recovery.
+	var summary doubaoQuotaSummaryData
+	var overview doubaoQuotaOverviewData
+	var cards struct {
+		Cards []doubaoCard `json:"cards"`
 	}
-
-	q := normalizeDoubaoQuota(summaryEnv.Data, overviewData, cards)
-	observeBalance(c.UID, q, summaryEnv.Data)
+	product := map[string]string{"product_line": "membership"}
+	if err := read(quotaSummaryPath, product, &summary); err != nil {
+		return out, err
+	}
+	if depleted, known := balanceState(summary, now); known && depleted {
+		q := normalizeDoubaoQuota(summary, overview, nil)
+		observeBalance(c.UID, q, summary)
+		return q, nil
+	}
+	if err := read(quotaOverviewPath, product, &overview); err != nil {
+		return out, err
+	}
+	if err := read(quotaCardsPath, map[string]any{"status_in": []int{1, 2, 3, 4}, "with_limit_status": true}, &cards); err != nil {
+		return out, err
+	}
+	if summary.CurrentSubscription == nil {
+		summary.CurrentSubscription = overview.CurrentSubscription
+	}
+	q := normalizeDoubaoQuota(summary, overview, cards.Cards)
+	observeBalance(c.UID, q, summary)
 	return q, nil
+}
+
+// Only live chat windows are relevant. An ambiguous window, stale timestamp or
+// conflict with an explicit aggregate is not evidence of depletion or recovery.
+func balanceState(s doubaoQuotaSummaryData, now time.Time) (bool, bool) {
+	total, known := parseQuotaNumber(s.QuotaRemainingAmount)
+	full, available := false, false
+	for _, sec := range []*doubaoLimitSection{s.WindowLimitSection, s.IncentiveQuotaSection} {
+		if sec == nil {
+			continue
+		}
+		for _, g := range sec.WindowLimitGroups {
+			if g.FeatureGroup != "monthly_quota" && g.FeatureGroup != "doubao_activity_reward_quota" {
+				continue
+			}
+			for _, w := range g.WindowLimits {
+				start, _ := time.Parse(time.RFC3339, parseQuotaTime(w.StartTime))
+				end, _ := time.Parse(time.RFC3339, parseQuotaTime(w.EndTime))
+				if start.After(now) || !end.IsZero() && !end.After(now) {
+					continue
+				}
+				used, u := parseQuotaNumber(w.UsedAmount)
+				limit, l := parseQuotaNumber(w.TotalAmount)
+				if !u || !l || limit <= 0 {
+					continue
+				}
+				if used >= limit {
+					full = true
+				} else {
+					available = true
+				}
+			}
+		}
+	}
+	if known {
+		if total == 0 && available || total > 0 && full && !available {
+			return false, false
+		}
+		return total == 0, true
+	}
+	return full && !available, full != available
 }
 
 func quotaCall(sender httpSender, c credential, path string, body any, now time.Time) ([]byte, error) {
@@ -166,10 +216,7 @@ func quotaCall(sender httpSender, c credential, path string, body any, now time.
 	if err != nil {
 		return nil, fmt.Errorf("transport failed")
 	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, &upstreamFailure{Status: http.StatusUnauthorized, Message: "unauthorized"}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusOK {
 		return nil, classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
 	}
 	return resp.Body, nil
@@ -265,7 +312,10 @@ func normalizeDoubaoQuota(summary doubaoQuotaSummaryData, overview doubaoQuotaOv
 			continue
 		}
 		remain, ok := parseQuotaNumber(card.TrackParams.CardBalance)
-		name := firstNonEmpty(card.SourceDisplayText, card.CardKey, "Bonus card")
+		if !ok {
+			continue
+		}
+		name := firstNonEmpty(card.SourceDisplayText, "Bonus card")
 		bucket := pluginapi.QuotaBucket{
 			Window:            name,
 			RemainingFraction: 1,
@@ -331,7 +381,7 @@ func quotaPlanName(sub *doubaoSubscription, gifted bool) string {
 }
 
 func parseQuotaNumber(raw json.RawMessage) (float64, bool) {
-	if len(raw) == 0 || string(raw) == "null" {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
 		return 0, false
 	}
 	var n float64

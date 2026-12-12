@@ -315,6 +315,9 @@ func newSafeImageClientWith(timeout time.Duration, lookup ipLookupFunc, dial raw
 		Timeout:   timeout,
 		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.User != nil || req.URL.Port() != "" || len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return fmt.Errorf("图片来源不安全")
+			}
 			if len(via) >= 5 {
 				return fmt.Errorf("图片链接重定向次数过多")
 			}
@@ -386,9 +389,7 @@ func detectImageMime(data []byte, hint string) (mimeType, ext string, err error)
 		return "image/webp", "webp", nil
 	}
 	det := strings.ToLower(strings.TrimSpace(http.DetectContentType(data)))
-	if det == "application/octet-stream" && hint != "" {
-		det = strings.ToLower(strings.TrimSpace(hint))
-	}
+	// A filename or MIME hint is not proof of image content.
 	switch det {
 	case "image/png":
 		return "image/png", "png", nil

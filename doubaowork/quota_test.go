@@ -77,6 +77,7 @@ func TestQuotaFetchNormalizesSummaryOverviewCards(t *testing.T) {
 }
 
 func TestQuotaFetchUnauthorized(t *testing.T) {
+	testStore(t)
 	c := testCredential()
 	credRaw, _ := json.Marshal(c)
 

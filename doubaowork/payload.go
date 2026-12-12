@@ -133,25 +133,25 @@ func parseChatRequest(raw []byte) (parsedChatRequest, error) {
 	toolChoiceReq := false
 	toolChoiceName := ""
 	if len(in.ToolChoice) > 0 && string(in.ToolChoice) != "null" {
-		var s string
-		if json.Unmarshal(in.ToolChoice, &s) == nil {
-			s = strings.TrimSpace(s)
-			if s != "" {
-				toolChoice = s
-				toolChoiceNone = s == "none"
-				toolChoiceReq = s == "required"
-			}
-		} else {
-			var obj map[string]any
-			if json.Unmarshal(in.ToolChoice, &obj) == nil && obj != nil {
-				toolChoice = obj
-				if fn, ok := obj["function"].(map[string]any); ok {
-					if name, ok := fn["name"].(string); ok {
-						toolChoiceName = strings.TrimSpace(name)
-					}
-				}
-			}
+		if err := json.Unmarshal(in.ToolChoice, &toolChoice); err != nil {
+			return parsedChatRequest{}, errors.New("invalid tool_choice")
 		}
+		switch choice := toolChoice.(type) {
+		case string:
+			toolChoiceNone = choice == "none"
+			toolChoiceReq = choice == "required"
+		case map[string]any:
+			if choice["type"] != "function" {
+				return parsedChatRequest{}, errors.New("unsupported tool_choice type")
+			}
+			fn, _ := choice["function"].(map[string]any)
+			toolChoiceName, _ = fn["name"].(string)
+		default:
+			return parsedChatRequest{}, errors.New("invalid tool_choice")
+		}
+	}
+	if len(conversation) == 0 {
+		return parsedChatRequest{}, errors.New("conversation is required")
 	}
 
 	toolsEnabled := len(in.Tools) > 0 && !toolChoiceNone
@@ -241,60 +241,60 @@ func normalizeChatMessage(raw json.RawMessage) (normalizedMessage, bool, error) 
 		return normalizedMessage{}, false, errors.New("messages contains a non-object item")
 	}
 	role := strings.TrimSpace(msg.Role)
-	if role == "" {
-		role = "user"
+	switch role {
+	case "user", "assistant", "tool", "system", "developer":
+	default:
+		return normalizedMessage{}, false, errors.New("missing or unsupported role")
 	}
-	content, hasImage := extractMessageText(msg.Content)
-	out := normalizedMessage{
-		Role:       role,
-		Content:    content,
-		ToolCallID: msg.ToolCallID,
+	if role != "assistant" && len(msg.ToolCalls) > 0 || role != "tool" && msg.ToolCallID != "" {
+		return normalizedMessage{}, false, errors.New("tool role mismatch")
 	}
-	if len(msg.ToolCalls) > 0 {
-		out.ToolCalls = make([]chatToolCall, 0, len(msg.ToolCalls))
-		for _, tc := range msg.ToolCalls {
-			tc.Type = "function"
-			out.ToolCalls = append(out.ToolCalls, tc)
+	for _, tc := range msg.ToolCalls {
+		if tc.Type != "" && tc.Type != "function" {
+			return normalizedMessage{}, false, errors.New("unsupported historical tool type")
 		}
 	}
-	return out, hasImage, nil
+	text, img, err := extractMessageText(msg.Content)
+	if err != nil {
+		return normalizedMessage{}, false, err
+	}
+	if text == "" && !img && len(msg.ToolCalls) == 0 && role != "tool" {
+		return normalizedMessage{}, false, errors.New("empty message")
+	}
+	return normalizedMessage{Role: role, Content: text, ToolCallID: msg.ToolCallID, ToolCalls: msg.ToolCalls}, img, nil
 }
-
-func extractMessageText(raw json.RawMessage) (string, bool) {
+func extractMessageText(raw json.RawMessage) (string, bool, error) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return "", false
+		return "", false, nil
 	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return s, false
+		return s, false, nil
 	}
-	var parts []json.RawMessage
-	if json.Unmarshal(raw, &parts) == nil {
-		var b strings.Builder
-		hasImage := false
-		for _, pRaw := range parts {
-			var ps string
-			if json.Unmarshal(pRaw, &ps) == nil {
-				b.WriteString(ps)
-				continue
+	var parts []struct {
+		Type string  `json:"type"`
+		Text *string `json:"text"`
+	}
+	invalid := errors.New("unsupported message content; refusing to drop history")
+	if json.Unmarshal(raw, &parts) != nil {
+		return "", false, invalid
+	}
+	var b strings.Builder
+	image := false
+	for _, part := range parts {
+		switch part.Type {
+		case "text", "input_text", "output_text":
+			if part.Text == nil {
+				return "", false, invalid
 			}
-			var part struct {
-				Type     string          `json:"type"`
-				Text     string          `json:"text"`
-				ImageURL json.RawMessage `json:"image_url"`
-			}
-			if json.Unmarshal(pRaw, &part) == nil {
-				switch part.Type {
-				case "text", "input_text", "output_text":
-					b.WriteString(part.Text)
-				case "image_url", "input_image", "image":
-					hasImage = true
-				}
-			}
+			b.WriteString(*part.Text)
+		case "image_url", "input_image", "image":
+			image = true
+		default:
+			return "", false, invalid
 		}
-		return b.String(), hasImage
 	}
-	return string(raw), false
+	return b.String(), image, nil
 }
 
 // buildUpstreamBody builds the JSON request payload for POST /chat/completion.

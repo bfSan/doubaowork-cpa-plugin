@@ -101,6 +101,7 @@ func claim(a localAccount, sender httpSender, now time.Time) string {
 var timerState struct {
 	sync.Mutex
 	stop chan struct{}
+	done chan struct{}
 }
 
 func stopWorker() {
@@ -108,7 +109,8 @@ func stopWorker() {
 	defer timerState.Unlock()
 	if timerState.stop != nil {
 		close(timerState.stop)
-		timerState.stop = nil
+		<-timerState.done
+		timerState.stop, timerState.done = nil, nil
 	}
 }
 func runDue(ctl control, now time.Time, stop <-chan struct{}) {
@@ -145,8 +147,10 @@ func startWorker() {
 		return
 	}
 	stop := make(chan struct{})
-	timerState.stop = stop
+	done := make(chan struct{})
+	timerState.stop, timerState.done = stop, done
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		for {

@@ -154,7 +154,7 @@ func parseMenuConfV2(mc menuConfV2) []doubaoModel {
 	if workMode == nil {
 		for i := range mc.ModeList.ItemList {
 			m := &mc.ModeList.ItemList[i]
-			if m.AgentMode == 1 && len(m.ModelList.ItemList) > 0 {
+			if m.AgentMode == 1 && m.DefaultConversationMode == "" && len(m.ModelList.ItemList) > 0 {
 				workMode = m
 				break
 			}
@@ -454,6 +454,9 @@ func fetchModels(sender httpSender, c credential) []doubaoModel {
 	return applyModelOrder(filterExcludedModels(live), true)
 }
 func reloadModels(sender httpSender, c credential) ([]doubaoModel, error) {
+	if err := guardSession(c); err != nil {
+		return nil, err
+	}
 	live, err := liveModels(sender, c)
 	if err == nil {
 		storeList(c.UID, live)
@@ -583,6 +586,9 @@ func modelsForAuth(req pluginapi.AuthModelRequest, sender httpSender) (pluginapi
 	c, err := readCredential(req.StorageJSON)
 	if err != nil {
 		return pluginapi.ModelResponse{}, err
+	}
+	if disabledJSON(req.StorageJSON) {
+		return staticModels(), nil
 	}
 	return modelResponse(fetchModels(sender, c)), nil
 }

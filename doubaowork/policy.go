@@ -176,6 +176,7 @@ func applyModelOrder(models []doubaoModel, hide bool) []doubaoModel {
 }
 
 type accountObservation struct {
+	Balance  *float64                      `json:"balance,omitempty"`
 	Quota    *pluginapi.QuotaFetchResponse `json:"quota,omitempty"`
 	At       time.Time                     `json:"quota_at"`
 	Expires  string                        `json:"plan_expires,omitempty"`
@@ -203,7 +204,6 @@ func observeError(uid string, status int) {
 	accountsRuntime.Lock()
 	defer accountsRuntime.Unlock()
 	o := accountsRuntime.byKey[key]
-	o.Stale = true
 	switch status {
 	case 401:
 		o.Status = "reauth_required"
@@ -223,17 +223,20 @@ func observeBalance(uid string, q pluginapi.QuotaFetchResponse, summary doubaoQu
 	o.At = nowFunc()
 	o.Stale = false
 	o.Quota = &q
-	o.Status = ""
+	if o.Status == "persistence_error" || o.Status == "cooldown" && !nowFunc().Before(o.Cooldown) {
+		o.Status = ""
+	}
 	o.Expires = ""
 	if s := summary.CurrentSubscription; s != nil {
 		o.Expires = parseQuotaTime(s.EndTime)
 	}
-	// Explicit aggregate balance wins. Missing, partial and per-feature values
-	// must never unpause a depleted account or disable an unknown subscription.
-	total, known := parseQuotaNumber(summary.QuotaRemainingAmount)
-	if known && total >= 0 {
-		o.Paused = total == 0
-		if o.Paused != policySnapshot().Paused[key] {
+	o.Balance = nil
+	if total, known := parseQuotaNumber(summary.QuotaRemainingAmount); known {
+		o.Balance = &total
+	}
+	if depleted, known := balanceState(summary, o.At); known {
+		o.Paused = depleted
+		if !getConfig().ReadOnly && o.Paused != policySnapshot().Paused[key] {
 			err := updatePolicy(func(j *journal) bool {
 				if o.Paused {
 					j.Paused[key] = true
@@ -249,13 +252,41 @@ func observeBalance(uid string, q pluginapi.QuotaFetchResponse, summary doubaoQu
 	}
 	accountsRuntime.byKey[key] = o
 }
-func guardQuota(c credential) error {
+
+// A challenge must not trigger automatic probes or a different account.
+func restoredLogin(uid string) {
+	accountsRuntime.Lock()
+	key := accountKey(uid)
+	o := accountsRuntime.byKey[key]
+	if o.Status == "reauth_required" || o.Status == "verification_required" {
+		o.Status = ""
+		accountsRuntime.byKey[key] = o
+	}
+	accountsRuntime.Unlock()
+	modelCacheMu.Lock()
+	delete(modelCache, uid)
+	modelCacheMu.Unlock()
+}
+func guardSession(c credential) error {
 	o := observation(c.UID)
-	if o.Paused {
-		return decisionError(&upstreamFailure{Code: "quota_exhausted", Status: 429, Message: "Doubao Work quota exhausted; refresh quota after reset", CredentialScoped: true, RetryAfter: 60})
+	if exp := c.sessionExpiry(); o.Status == "reauth_required" || !exp.IsZero() && !nowFunc().Before(exp) {
+		return pluginabiError("reauth_required", "Doubao Work sign-in expired", 401)
+	}
+	if o.Status == "verification_required" {
+		return pluginabiError("verification_required", "manual verification and re-authorization required", 403)
 	}
 	if nowFunc().Before(o.Cooldown) {
 		return decisionError(&upstreamFailure{Code: "rate_limited", Status: 429, Message: "Doubao Work temporary cooldown", CredentialScoped: true, RetryAfter: 30})
+	}
+	return nil
+}
+
+func guardQuota(c credential) error {
+	if err := guardSession(c); err != nil {
+		return err
+	}
+	if observation(c.UID).Paused {
+		return decisionError(&upstreamFailure{Code: "quota_exhausted", Status: 429, Message: "Doubao Work quota exhausted; refresh quota after reset", CredentialScoped: true, RetryAfter: 60})
 	}
 	return nil
 }

@@ -3,21 +3,15 @@ package main
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-const (
-	chatCompletionPath  = "/chat/completion"
-	captchaCooldownTime = 5 * time.Minute
-	captchaProbeGap     = 30 * time.Second
-)
+const chatCompletionPath = "/chat/completion"
 
 type credentialGate struct {
 	cond   *sync.Cond
@@ -47,78 +41,6 @@ func acquire(id string) func() {
 		g.cond.Broadcast()
 		gateMu.Unlock()
 	}
-}
-
-type challengeState struct {
-	until     time.Time
-	lastProbe time.Time
-}
-
-var (
-	challengeMu     sync.Mutex
-	challengeStates = map[string]*challengeState{}
-)
-
-func challengeKey(authID string, c credential) string {
-	if authID != "" {
-		return authID
-	}
-	return c.UID
-}
-
-func noteCaptchaChallenge(key string) {
-	challengeMu.Lock()
-	challengeStates[key] = &challengeState{until: nowFunc().Add(captchaCooldownTime)}
-	challengeMu.Unlock()
-}
-
-func clearCaptchaChallenges() {
-	challengeMu.Lock()
-	challengeStates = map[string]*challengeState{}
-	challengeMu.Unlock()
-}
-
-// checkCaptchaCooldown returns a 403 error if the credential recently triggered
-// Doubao's 710022004 human verification challenge. At most once every 30s it
-// probes the read-only /alice/user/launch endpoint; if Doubao responds cleanly,
-// cooldown clears early.
-func checkCaptchaCooldown(key string, sender httpSender, c credential) error {
-	now := nowFunc()
-	challengeMu.Lock()
-	st := challengeStates[key]
-	if st == nil || !now.Before(st.until) {
-		delete(challengeStates, key)
-		challengeMu.Unlock()
-		return nil
-	}
-	shouldProbe := st.lastProbe.IsZero() || now.Sub(st.lastProbe) >= captchaProbeGap
-	if shouldProbe {
-		st.lastProbe = now
-	}
-	left := st.until.Sub(now)
-	challengeMu.Unlock()
-
-	if shouldProbe {
-		if _, _, err := fetchLaunchInfo(sender, c, now); err == nil {
-			challengeMu.Lock()
-			delete(challengeStates, key)
-			challengeMu.Unlock()
-			return nil
-		}
-	}
-	secs := int(left.Seconds())
-	if secs < 30 {
-		secs = 30
-	}
-	f := &upstreamFailure{
-		Code:             "captcha_required",
-		Message:          fmt.Sprintf("Doubao Work credential is in risk-control cooldown (~%ds left); complete verification on https://www.doubao.com/chat/", secs),
-		Status:           http.StatusForbidden,
-		RetryAfter:       secs,
-		CredentialScoped: true,
-		CaptchaChallenge: true,
-	}
-	return decisionError(f)
 }
 
 type requestPlan struct {
@@ -152,15 +74,14 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 	}
 	m, ok := findModel(sender, c, modelName)
 	if !ok {
+		if err := guardQuota(c); err != nil {
+			return plan, err
+		}
 		return plan, pluginabi.NewError("unknown_model", "model unavailable for this account", 400)
 	}
 	_, level, err := selectEffort(m, chat.ReasoningEffort)
 	if err != nil {
 		return plan, pluginabi.NewError("invalid_request", err.Error(), http.StatusBadRequest)
-	}
-	authKey := challengeKey(req.AuthID, c)
-	if err := checkCaptchaCooldown(authKey, sender, c); err != nil {
-		return plan, err
 	}
 	if chat.HasImageInput {
 		if !m.Vision {
@@ -177,7 +98,7 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 		ModelName:   modelName,
 		EffortLevel: level,
 		Credential:  c,
-		AuthKey:     authKey,
+		AuthKey:     c.UID,
 	}, nil
 }
 
@@ -208,6 +129,9 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 	}
 	release := acquire(plan.AuthKey)
 	defer release()
+	if err := guardQuota(plan.Credential); err != nil {
+		return pluginapi.ExecutorResponse{}, err
+	}
 
 	httpReq, err := plan.httpRequest()
 	if err != nil {
@@ -221,9 +145,6 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || (!strings.Contains(contentType, "text/event-stream") && !bytes.Contains(resp.Body, []byte("data:"))) {
 		f := classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
 		observeError(plan.Credential.UID, f.Status)
-		if f.CaptchaChallenge {
-			noteCaptchaChallenge(plan.AuthKey)
-		}
 		return pluginapi.ExecutorResponse{}, decisionError(f)
 	}
 
@@ -235,9 +156,6 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 	for _, ev := range events {
 		if ev.Err != nil {
 			observeError(plan.Credential.UID, ev.Err.Status)
-			if ev.Err.CaptchaChallenge {
-				noteCaptchaChallenge(plan.AuthKey)
-			}
 			return pluginapi.ExecutorResponse{}, decisionError(ev.Err)
 		}
 		content.WriteString(ev.Content)
@@ -357,9 +275,6 @@ type streamPump struct {
 func (p *streamPump) deliver(events []doubaoEvent) bool {
 	for _, ev := range events {
 		if ev.Err != nil {
-			if ev.Err.CaptchaChallenge {
-				noteCaptchaChallenge(p.plan.AuthKey)
-			}
 			observeError(p.plan.Credential.UID, ev.Err.Status)
 			closeStreamErrHook(p.target, ev.Err.Message, decisionError(ev.Err))
 			return false
@@ -433,6 +348,10 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 		return nil, err
 	}
 	release := acquire(plan.AuthKey)
+	if err := guardQuota(plan.Credential); err != nil {
+		release()
+		return nil, err
+	}
 	response, err := openHTTPStream(plan, callbackID)
 	if err != nil {
 		release()
@@ -445,14 +364,11 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 	contentType := strings.ToLower(response.Headers.Get("Content-Type"))
 	if response.StatusCode < 200 || response.StatusCode >= 300 || strings.Contains(contentType, "application/json") {
 		raw, readErr := readWholeStream(response.StreamID)
-		release()
+		defer release()
 		if readErr != nil {
 			return nil, pluginabi.NewError("transport_error", "Doubao Work upstream stream failed", http.StatusServiceUnavailable)
 		}
 		f := classifyUpstream(response.StatusCode, response.Headers, raw)
-		if f.CaptchaChallenge {
-			noteCaptchaChallenge(plan.AuthKey)
-		}
 		observeError(plan.Credential.UID, f.Status)
 		return nil, decisionError(f)
 	}
@@ -494,11 +410,8 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 	for _, ev := range pending {
 		if ev.Err != nil {
 			closeHostStreamHook(response.StreamID)
-			if ev.Err.CaptchaChallenge {
-				noteCaptchaChallenge(plan.AuthKey)
-			}
-			release()
 			observeError(plan.Credential.UID, ev.Err.Status)
+			release()
 			return nil, decisionError(ev.Err)
 		}
 	}

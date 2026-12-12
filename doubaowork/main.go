@@ -95,7 +95,10 @@ func cliproxyPluginFree(ptr unsafe.Pointer, size C.size_t) {
 }
 
 //export cliproxyPluginShutdown
-func cliproxyPluginShutdown() { closeAllFlows() }
+func cliproxyPluginShutdown() {
+	stopWorker()
+	closeAllFlows()
+}
 
 func writeResponse(out *C.cliproxy_buffer, raw []byte) {
 	if len(raw) == 0 || out == nil {

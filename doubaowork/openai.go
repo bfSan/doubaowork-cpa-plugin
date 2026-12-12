@@ -54,9 +54,7 @@ func buildCompletionResponse(modelName string, chat parsedChatRequest, content, 
 }
 
 // streamAnswer converts Doubao SSE deltas into OpenAI chat.completion.chunk SSE
-// frames. For requests with tools, reasoning streams immediately while content
-// uses a fast-path check on its first non-whitespace token: plain text streams
-// immediately, whereas JSON tool-call envelopes buffer until complete.
+// frames. Never commit a tool batch before validating the complete answer.
 type streamAnswer struct {
 	id           string
 	created      int64
@@ -110,7 +108,9 @@ func (w *streamAnswer) emitDelta(delta map[string]any) []byte {
 		delta["role"] = "assistant"
 		w.roleSent = true
 	}
-	w.said = true
+	if content, ok := delta["content"].(string); strings.TrimSpace(content) != "" && ok || delta["tool_calls"] != nil {
+		w.said = true
+	}
 	return w.chunkFrame(delta, nil, nil)
 }
 

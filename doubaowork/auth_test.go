@@ -291,7 +291,7 @@ func TestParseAuthPreservesHostMetadata(t *testing.T) {
 	if !resp.Handled {
 		t.Fatal("parseAuth did not handle doubaowork credential")
 	}
-	if resp.Auth.Metadata["note"] != "work account" || resp.Auth.Metadata["prefix"] != "db" || resp.Auth.Metadata["proxy_url"] != "http://127.0.0.1:7890" {
+	if resp.Auth.Prefix != "db" || resp.Auth.ProxyURL != "http://127.0.0.1:7890" || resp.Auth.Metadata["note"] != "work account" || resp.Auth.Metadata["prefix"] != "db" || resp.Auth.Metadata["proxy_url"] != "http://127.0.0.1:7890" {
 		t.Fatalf("host metadata dropped: %#v", resp.Auth.Metadata)
 	}
 	if _, leaked := resp.Auth.Metadata["cookies"]; leaked {
@@ -303,6 +303,7 @@ func TestParseAuthPreservesHostMetadata(t *testing.T) {
 }
 
 func TestRefreshCredentialAndExpired(t *testing.T) {
+	testStore(t)
 	c := testCredential()
 	raw, _ := json.Marshal(c)
 

@@ -614,6 +614,7 @@
               "sub",
             ),
             node("p", "套餐：" + (q.subscription?.plan || "未知") + "　到期：" + value(u.plan_expires)),
+            node("p", "总剩余额度：" + (u.balance?.toLocaleString() ?? "未知")),
           );
           for (const g of q.groups || [])
             for (const b of g.buckets || []) {

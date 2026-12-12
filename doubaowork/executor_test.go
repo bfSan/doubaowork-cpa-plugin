@@ -104,10 +104,8 @@ func TestDoubaoSSEParser(t *testing.T) {
 func TestExecuteBufferedWithoutDeletingHistory(t *testing.T) {
 	t.Cleanup(func() {
 		clearModelCache()
-		clearCaptchaChallenges()
 	})
 	clearModelCache()
-	clearCaptchaChallenges()
 
 	c := testCredential()
 	credRaw, _ := json.Marshal(c)
@@ -166,7 +164,6 @@ func TestExecuteBufferedWithoutDeletingHistory(t *testing.T) {
 func TestExecuteStreamingAndCleanup(t *testing.T) {
 	t.Cleanup(func() {
 		clearModelCache()
-		clearCaptchaChallenges()
 		readStreamChunk = readHostStream
 		closeHostStreamHook = closeHostStream
 		emitStreamFrame = emitStreamChunk
@@ -175,7 +172,6 @@ func TestExecuteStreamingAndCleanup(t *testing.T) {
 		openHTTPStream = openUpstreamStream
 	})
 	clearModelCache()
-	clearCaptchaChallenges()
 
 	c := testCredential()
 	credRaw, _ := json.Marshal(c)
@@ -261,10 +257,8 @@ func TestExecuteStreamingAndCleanup(t *testing.T) {
 
 func TestUpstreamErrorClassificationAndCaptchaCooldown(t *testing.T) {
 	t.Cleanup(func() {
-		clearCaptchaChallenges()
 		nowFunc = time.Now
 	})
-	clearCaptchaChallenges()
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	nowFunc = func() time.Time { return now }
 
@@ -281,28 +275,26 @@ func TestUpstreamErrorClassificationAndCaptchaCooldown(t *testing.T) {
 		t.Fatalf("auth error = %#v", fAuth)
 	}
 
-	// 710022004 captcha -> 403, cooldown, then clears when read-only launch succeeds
+	// Only manual re-authorization can unlock a challenged session.
 	fCap := classifyUpstream(403, nil, []byte(`{"code":710022004,"message":"verify","decision":"{\"subtype\":\"semantic_reasoning\"}"}`))
 	if fCap.Status != 403 || !fCap.CaptchaChallenge || !fCap.CredentialScoped || fCap.RetryAfter != 300 {
 		t.Fatalf("captcha error = %#v", fCap)
 	}
 
 	c := testCredential()
-	noteCaptchaChallenge("auth-cap")
-	failLaunch := fakeSender(func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
-		return pluginapi.HTTPResponse{StatusCode: 403}, nil
-	})
-	if err := checkCaptchaCooldown("auth-cap", failLaunch, c); err == nil {
-		t.Fatal("expected cooldown error while launch probe fails")
+	testStore(t)
+	observeError(c.UID, fCap.Status)
+	now = now.Add(31 * time.Minute)
+	raw, _ := json.Marshal(c)
+	if _, err := prepareRequest(pluginapi.ExecutorRequest{StorageJSON: raw, Model: "doubao-auto"}, fakeSender(func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		t.Fatal("automatic challenge probe")
+		return pluginapi.HTTPResponse{}, nil
+	})); statusOf(err) != 403 {
+		t.Fatal("manual verification not required")
 	}
-
-	// Advance 31s so next probe runs and clears cooldown when launch returns 200.
-	now = now.Add(31 * time.Second)
-	okLaunch := fakeSender(func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
-		return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"assistant_bot_id":"7338286299411103781"}}`)}, nil
-	})
-	if err := checkCaptchaCooldown("auth-cap", okLaunch, c); err != nil {
-		t.Fatalf("expected cooldown to clear after launch probe succeeded: %v", err)
+	restoredLogin(c.UID)
+	if guardQuota(c) != nil {
+		t.Fatal("new login remained blocked")
 	}
 
 	// countTokens returns 501

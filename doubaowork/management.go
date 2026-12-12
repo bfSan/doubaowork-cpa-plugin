@@ -56,16 +56,35 @@ func disabledJSON(raw []byte) bool {
 	}
 	return true
 }
-func (ctl control) accounts() ([]localAccount, error) {
+func (ctl control) entries() ([]pluginapi.HostAuthFileEntry, error) {
 	var list struct {
 		Files []pluginapi.HostAuthFileEntry `json:"files"`
 	}
 	if err := ctl.call("host.auth.list", struct{}{}, &list); err != nil {
 		return nil, err
 	}
+	return list.Files, nil
+}
+func (ctl control) vacant(name string) error {
+	entries, err := ctl.entries()
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if strings.EqualFold(filepath.Base(e.Name), name) {
+			return errors.New("credential filename occupied")
+		}
+	}
+	return nil
+}
+func (ctl control) accounts() ([]localAccount, error) {
+	files, err := ctl.entries()
+	if err != nil {
+		return nil, err
+	}
 	var accounts []localAccount
 	seen := make(map[string]bool)
-	for _, e := range list.Files {
+	for _, e := range files {
 		if !strings.EqualFold(firstNonEmpty(e.Provider, e.Type), credentialProvider) || e.RuntimeOnly || e.AuthIndex == "" || e.Name == "" || filepath.Base(e.Name) != e.Name || !strings.HasSuffix(e.Name, ".json") {
 			continue
 		}
@@ -118,7 +137,10 @@ func (ctl control) mergeLogin(auth pluginapi.AuthData) (pluginapi.AuthData, erro
 		if auth.Disabled {
 			auth.Metadata["disabled"] = true
 		}
-		break
+		return auth, nil
+	}
+	if err := ctl.vacant(auth.FileName); err != nil {
+		return pluginapi.AuthData{}, err
 	}
 	return auth, nil
 }
@@ -155,6 +177,11 @@ func (ctl control) importNew(records []json.RawMessage) (int, int, error) {
 			item.StorageJSON, _ = json.Marshal(v)
 		}
 		fresh = append(fresh, item)
+	}
+	for _, item := range fresh {
+		if err := ctl.vacant(item.FileName); err != nil {
+			return 0, 0, err
+		}
 	}
 	for i, item := range fresh {
 		if err := ctl.save(item.FileName, item.StorageJSON); err != nil {

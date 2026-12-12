@@ -167,7 +167,7 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 	}
 
 	var out []doubaoEvent
-	// Capture conversation_id as early as possible so ephemeral cleanup works even on error.
+	// Capture conversation_id as early as possible for this response only.
 	convID := firstNonEmpty(envelope.ConversationID)
 	if convID == "" && envelope.AckMeta != nil {
 		convID = strings.TrimSpace(envelope.AckMeta.ConversationID)
@@ -180,7 +180,7 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 		out = append(out, doubaoEvent{ConvID: convID})
 	}
 
-	if eventName == "STREAM_ERROR" || envelope.ErrorCode != 0 || (envelope.ErrorDetails != nil && envelope.ErrorDetails.HasError) {
+	if eventName == "STREAM_ERROR" || envelope.ErrorCode != 0 || envelope.Code != 0 || (envelope.ErrorDetails != nil && envelope.ErrorDetails.HasError) {
 		return append(out, doubaoEvent{Err: classifyUpstreamBody(http.StatusBadGateway, []byte(dataStr))})
 	}
 
@@ -368,10 +368,10 @@ func (p *doubaoEvents) applyBlocks(messageID string, blocks []sseBlock, defaultO
 		}
 
 		reasoning := p.isReasoningBlock(messageID, cur)
-		p.produced = true
 		if reasoning {
 			out = append(out, doubaoEvent{Reasoning: delta})
 		} else {
+			p.produced = true
 			out = append(out, doubaoEvent{Content: delta})
 		}
 	}

@@ -130,10 +130,13 @@ func handleMethod(method string, raw []byte) (any, error) {
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
 		}
+		stopWorker()
 		if err := configure(r.ConfigYAML); err != nil {
+			if method == "plugin.reconfigure" {
+				startWorker()
+			}
 			return nil, pluginabi.NewError("invalid_config", err.Error(), 400)
 		}
-		stopWorker()
 		startWorker()
 		return registration(), nil
 	case "plugin.quiesce", "plugin.shutdown":
@@ -197,6 +200,9 @@ func handleMethod(method string, raw []byte) (any, error) {
 				return nil, pluginabi.NewError("merge_failed", "cannot preserve existing credential", 409)
 			}
 			v.Auth = auth
+			if c, err := readCredential(auth.StorageJSON); err == nil {
+				restoredLogin(c.UID)
+			}
 		}
 		return v, nil
 	case "auth.refresh":
@@ -214,7 +220,15 @@ func handleMethod(method string, raw []byte) (any, error) {
 			if errors.As(err, &expired) {
 				return nil, pluginabi.NewError("reauth_required", err.Error(), 401)
 			}
-			return nil, pluginabi.NewError("refresh_error", err.Error(), 503)
+			var f *upstreamFailure
+			if errors.As(err, &f) {
+				return nil, decisionError(f)
+			}
+			var e *pluginabi.Error
+			if errors.As(err, &e) {
+				return nil, e
+			}
+			return nil, pluginabi.NewError("refresh_error", "Doubao Work credential refresh failed", 503)
 		}
 		return v, nil
 	case "management.register":

@@ -791,7 +791,7 @@ func fetchAccountInfo(sender httpSender, deviceID, installID string, cookies []c
 		return accountInfo{}, cookies, signInExpired()
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return accountInfo{}, cookies, fmt.Errorf("Doubao account check failed: HTTP %d", resp.StatusCode)
+		return accountInfo{}, cookies, classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
 	}
 	var parsed struct {
 		Message string `json:"message"`
@@ -859,6 +859,17 @@ func sendSecurityTokenBeat(sender httpSender, c credential, now time.Time) ([]co
 	})
 	if err != nil {
 		return c.Cookies, err
+	}
+	if resp.StatusCode != 200 {
+		return nil, classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
+	}
+	var result struct {
+		Code      int    `json:"code"`
+		ErrorCode int    `json:"error_code"`
+		Message   string `json:"message"`
+	}
+	if json.Unmarshal(resp.Body, &result) != nil || result.Code != 0 || result.ErrorCode != 0 || result.Message == "error" {
+		return nil, classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
 	}
 	return mergeCookies(c.Cookies, parseSetCookieHeaders(resp.Headers, endpoint, now), now), nil
 }
@@ -961,10 +972,13 @@ func refreshCredential(req pluginapi.AuthRefreshRequest, sender httpSender) (plu
 	if err != nil {
 		return out, errors.New("invalid Doubao Work credential")
 	}
-	key := req.AuthID
-	if key == "" {
-		key = c.UID
+	if disabledJSON(req.StorageJSON) || req.Metadata["disabled"] == true {
+		return out, pluginabiError("disabled", "credential disabled", 403)
 	}
+	if err := guardSession(c); err != nil {
+		return out, err
+	}
+	key := accountKey(c.UID)
 	refreshMu.Lock()
 	if flight := refreshFlights[key]; flight != nil {
 		refreshMu.Unlock()
@@ -979,6 +993,14 @@ func refreshCredential(req pluginapi.AuthRefreshRequest, sender httpSender) (plu
 	refreshMu.Unlock()
 
 	flight.result, flight.err = renewOnce(sender, c)
+	if flight.err != nil {
+		var expired *expiredError
+		if errors.As(flight.err, &expired) {
+			observeError(c.UID, 401)
+		} else {
+			observeError(c.UID, statusOf(flight.err))
+		}
+	}
 	refreshMu.Lock()
 	delete(refreshFlights, key)
 	refreshMu.Unlock()
@@ -999,7 +1021,9 @@ func buildRefreshResponse(req pluginapi.AuthRefreshRequest, refreshed credential
 	_ = json.Unmarshal(raw, &merged)
 	raw, _ = json.Marshal(merged)
 	metadata := refreshMetadata(req, refreshed)
-	metadata["email"] = refreshed.label()
+	if mail, _ := metadata["email"].(string); mail == "" {
+		metadata["email"] = refreshed.label()
+	}
 	metadata["type"] = credentialProvider
 	metadata["oauth_provider"] = credentialProvider
 	next := nextRefresh(refreshed)
@@ -1008,6 +1032,8 @@ func buildRefreshResponse(req pluginapi.AuthRefreshRequest, refreshed credential
 			Provider:         credentialProvider,
 			ID:               req.AuthID,
 			Label:            refreshed.label(),
+			Prefix:           metadataText(metadata, "prefix"),
+			ProxyURL:         firstNonEmpty(metadataText(metadata, "proxy_url"), metadataText(metadata, "proxy-url")),
 			Disabled:         disabledJSON(raw) || metadata["disabled"] == true,
 			StorageJSON:      raw,
 			Metadata:         metadata,
@@ -1019,9 +1045,11 @@ func buildRefreshResponse(req pluginapi.AuthRefreshRequest, refreshed credential
 
 func renewOnce(sender httpSender, c credential) (credential, error) {
 	now := nowFunc()
-	if updatedCookies, err := sendSecurityTokenBeat(sender, c, now); err == nil {
-		c.Cookies = updatedCookies
+	updated, err := sendSecurityTokenBeat(sender, c, now)
+	if err != nil {
+		return credential{}, err
 	}
+	c.Cookies = updated
 	acct, updatedCookies, err := fetchAccountInfo(sender, c.DeviceID, c.InstallID, c.Cookies, now)
 	if err != nil {
 		return credential{}, err
@@ -1089,6 +1117,8 @@ func parseAuth(req pluginapi.AuthParseRequest) pluginapi.AuthParseResponse {
 			ID:               name,
 			FileName:         req.FileName,
 			Label:            label,
+			Prefix:           metadataText(metadata, "prefix"),
+			ProxyURL:         firstNonEmpty(metadataText(metadata, "proxy_url"), metadataText(metadata, "proxy-url")),
 			Disabled:         disabledJSON(req.RawJSON),
 			StorageJSON:      append([]byte(nil), req.RawJSON...),
 			Metadata:         metadata,
@@ -1145,4 +1175,9 @@ func credentialJSONKeys(own any) []string {
 		}
 	}
 	return keys
+}
+
+func metadataText(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return strings.TrimSpace(s)
 }
