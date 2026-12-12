@@ -97,30 +97,33 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 	if err != nil {
 		return out, pluginabiError("invalid_auth", "invalid Doubao Work credential", http.StatusUnauthorized)
 	}
+	if disabledJSON(req.StorageJSON) {
+		return out, pluginabiError("disabled", "credential disabled", 403)
+	}
 	now := nowFunc()
 
 	summaryRaw, err := quotaCall(sender, c, quotaSummaryPath, map[string]any{"product_line": "membership"}, now)
 	if err != nil {
+		observeError(c.UID, statusOf(err))
 		if statusOf(err) == http.StatusUnauthorized {
 			return out, pluginabiError("invalid_auth", "Doubao Work sign-in has expired; sign in again", http.StatusUnauthorized)
 		}
 		return out, pluginabiError("usage_error", "Doubao Work quota failed: "+err.Error(), http.StatusBadGateway)
 	}
 	var summaryEnv struct {
-		Code int                    `json:"code"`
+		Code *int                   `json:"code"`
 		Msg  string                 `json:"msg"`
 		Data doubaoQuotaSummaryData `json:"data"`
 	}
-	if json.Unmarshal(summaryRaw, &summaryEnv) != nil {
+	if json.Unmarshal(summaryRaw, &summaryEnv) != nil || summaryEnv.Code == nil {
+		observeError(c.UID, 502)
 		return out, pluginabiError("usage_error", "Doubao Work returned an invalid quota response", http.StatusBadGateway)
 	}
-	if summaryEnv.Code == 710012000 || summaryEnv.Code == 710012001 {
-		return out, pluginabiError("invalid_auth", "Doubao Work sign-in has expired; sign in again", http.StatusUnauthorized)
+	if *summaryEnv.Code != 0 {
+		f := classifyUpstream(200, nil, summaryRaw)
+		observeError(c.UID, f.Status)
+		return out, decisionError(f)
 	}
-	if summaryEnv.Code != 0 {
-		return out, pluginabiError("usage_error", firstNonEmpty(summaryEnv.Msg, fmt.Sprintf("Doubao Work quota error %d", summaryEnv.Code)), http.StatusBadGateway)
-	}
-
 	// Best-effort secondary reads for gifted-plan badge and activity cards.
 	var overviewData doubaoQuotaOverviewData
 	if overviewRaw, err := quotaCall(sender, c, quotaOverviewPath, map[string]any{"product_line": "membership"}, now); err == nil {
@@ -146,7 +149,9 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 		}
 	}
 
-	return normalizeDoubaoQuota(summaryEnv.Data, overviewData, cards), nil
+	q := normalizeDoubaoQuota(summaryEnv.Data, overviewData, cards)
+	observeBalance(c.UID, q, summaryEnv.Data)
+	return q, nil
 }
 
 func quotaCall(sender httpSender, c credential, path string, body any, now time.Time) ([]byte, error) {
@@ -165,7 +170,7 @@ func quotaCall(sender httpSender, c credential, path string, body any, now time.
 		return nil, &upstreamFailure{Status: http.StatusUnauthorized, Message: "unauthorized"}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
 	}
 	return resp.Body, nil
 }
@@ -248,14 +253,7 @@ func normalizeDoubaoQuota(summary doubaoQuotaSummaryData, overview doubaoQuotaOv
 						Format: "percent",
 					})
 				default:
-					bucket.Description = "0 credits left"
-					out.Summary = append(out.Summary, pluginapi.QuotaMetric{
-						Key:    metricKey,
-						Label:  windowLabel,
-						Value:  0,
-						Unit:   "credits",
-						Format: "number",
-					})
+					continue
 				}
 				group.Buckets = append(group.Buckets, bucket)
 			}
@@ -295,10 +293,14 @@ func normalizeDoubaoQuota(summary doubaoQuotaSummaryData, overview doubaoQuotaOv
 	}
 
 	if len(group.Buckets) == 0 {
-		if rem, ok := parseQuotaNumber(summary.QuotaRemainingAmount); ok && rem > 0 {
+		if rem, ok := parseQuotaNumber(summary.QuotaRemainingAmount); ok && rem >= 0 {
+			pct := float64(1)
+			if rem == 0 {
+				pct = 0
+			}
 			group.Buckets = append(group.Buckets, pluginapi.QuotaBucket{
 				Window:            "Credits",
-				RemainingFraction: 1,
+				RemainingFraction: pct,
 				Description:       fmt.Sprintf("%s credits left", formatQuotaAmount(rem)),
 			})
 			out.Summary = append(out.Summary, pluginapi.QuotaMetric{
@@ -308,22 +310,11 @@ func normalizeDoubaoQuota(summary doubaoQuotaSummaryData, overview doubaoQuotaOv
 				Unit:   "credits",
 				Format: "number",
 			})
-		} else {
-			group.Buckets = append(group.Buckets, pluginapi.QuotaBucket{
-				Window:            "Credits",
-				RemainingFraction: 0,
-				Description:       "0 credits left",
-			})
-			out.Summary = append(out.Summary, pluginapi.QuotaMetric{
-				Key:    "credits",
-				Label:  "Credits",
-				Value:  0,
-				Unit:   "credits",
-				Format: "number",
-			})
 		}
 	}
-
+	if len(group.Buckets) == 0 {
+		return out
+	}
 	out.Groups = append(out.Groups, group)
 	return out
 }

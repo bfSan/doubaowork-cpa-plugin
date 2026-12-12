@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -79,6 +80,8 @@ func registration() any {
 			GitHubRepository: "https://github.com/bfSan/doubaowork-cpa-plugin",
 			Logo:             resourceAssetURL(pluginLogo),
 			ConfigFields: []pluginapi.ConfigField{
+				{Name: "state_dir", Type: pluginapi.ConfigFieldTypeString, Default: "", Description: "Absolute path to a private 0700 directory for settings and check-in receipts."},
+				{Name: "read_only", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Disable sign-in, background tasks, imports and credential changes; allow inference and reads."},
 				{
 					Name:        "max_concurrency",
 					Type:        pluginapi.ConfigFieldTypeInteger,
@@ -130,8 +133,11 @@ func handleMethod(method string, raw []byte) (any, error) {
 		if err := configure(r.ConfigYAML); err != nil {
 			return nil, pluginabi.NewError("invalid_config", err.Error(), 400)
 		}
+		stopWorker()
+		startWorker()
 		return registration(), nil
 	case "plugin.quiesce", "plugin.shutdown":
+		stopWorker()
 		closeAllFlows()
 		return map[string]any{}, nil
 	case "auth.identifier":
@@ -151,6 +157,9 @@ func handleMethod(method string, raw []byte) (any, error) {
 		setAuthDir(r.Host.AuthDir)
 		return parseAuth(r), nil
 	case "auth.login.start":
+		if getConfig().ReadOnly {
+			return nil, pluginabi.NewError("read_only", "credential changes disabled", 403)
+		}
 		var r rpcAuthStart
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
@@ -166,6 +175,9 @@ func handleMethod(method string, raw []byte) (any, error) {
 		}
 		return v, nil
 	case "auth.login.poll":
+		if getConfig().ReadOnly {
+			return nil, pluginabi.NewError("read_only", "credential changes disabled", 403)
+		}
 		var r rpcAuthPoll
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
@@ -179,8 +191,18 @@ func handleMethod(method string, raw []byte) (any, error) {
 			}
 			return nil, pluginabi.NewError("auth_error", err.Error(), 400)
 		}
+		if v.Status == pluginapi.AuthLoginStatusSuccess {
+			auth, e := hostControl(r.CallbackID).mergeLogin(v.Auth)
+			if e != nil {
+				return nil, pluginabi.NewError("merge_failed", "cannot preserve existing credential", 409)
+			}
+			v.Auth = auth
+		}
 		return v, nil
 	case "auth.refresh":
+		if getConfig().ReadOnly {
+			return nil, pluginabi.NewError("read_only", "credential changes disabled", 403)
+		}
 		var r rpcAuthRefresh
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
@@ -196,11 +218,12 @@ func handleMethod(method string, raw []byte) (any, error) {
 		}
 		return v, nil
 	case "management.register":
-		return map[string]any{"resources": []map[string]any{
+		return map[string]any{"routes": managementRoutes(), "resources": []map[string]any{
+			{"path": "/panel", "menu": "Doubao Work", "description": "账号、额度、模型与签到"},
 			{"path": "/" + pluginLogo, "menu": "", "description": "Plugin sticker mark: the plugin's face in a store."},
 			{"path": "/" + doubaoWorkMark, "menu": "", "description": "Doubao Work provider mark for the sign-in entry."},
 			{"path": "/omc.json", "menu": "", "description": "Public, optional OMC plugin declaration."},
-			{"path": "/login", "menu": "Doubao Work", "description": "Embedded QR sign-in page for Doubao Work (works behind domains, IPs, reverse proxies, and OMC plugin-host)."},
+			{"path": "/login", "menu": "", "description": "Embedded QR sign-in page for Doubao Work (works behind domains, IPs, reverse proxies, and OMC plugin-host)."},
 			{"path": "/qr", "menu": "", "description": "Passive QR sign-in page for an active Doubao Work login flow."},
 			{"path": "/qr-image", "menu": "", "description": "Passive PNG QR code image for an active Doubao Work login flow."},
 			{"path": "/qr-status", "menu": "", "description": "Passive status JSON for an active Doubao Work login flow."},
@@ -209,6 +232,9 @@ func handleMethod(method string, raw []byte) (any, error) {
 		var r rpcManagement
 		if err := unmarshal(raw, &r); err != nil {
 			return nil, err
+		}
+		if strings.HasPrefix(r.Path, managementRoot) {
+			return hostControl(r.CallbackID).manage(r.ManagementRequest), nil
 		}
 		return handleManagementResource(r.ManagementRequest)
 	case "model.static":

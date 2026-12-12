@@ -19,6 +19,9 @@ const publicAssetBaseURL = resourcePrefix + "/"
 const pluginLogo = "logo.png"
 const doubaoWorkMark = "doubaowork.png"
 
+//go:embed assets/panel.html
+var panelHTML []byte
+
 //go:embed assets/logo.png
 var pluginLogoPNG []byte
 
@@ -54,6 +57,14 @@ func handleManagementResource(req pluginapi.ManagementRequest) (pluginapi.Manage
 			return methodNotAllowed(), nil
 		}
 		return staticResponse("application/json; charset=utf-8", "no-cache", []byte(omcDescriptorJSON)), nil
+	case resourcePrefix + "/panel":
+		if req.Method != http.MethodGet {
+			return methodNotAllowed(), nil
+		}
+		resp := staticResponse("text/html; charset=utf-8", "no-store", panelHTML)
+		resp.Headers.Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'self'; form-action 'none'")
+		resp.Headers.Set("Referrer-Policy", "no-referrer")
+		return resp, nil
 	case resourcePrefix + "/login":
 		if req.Method != http.MethodGet {
 			return methodNotAllowed(), nil

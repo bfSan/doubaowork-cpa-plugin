@@ -926,6 +926,9 @@ func authFor(c credential) pluginapi.AuthData {
 }
 
 func nextRefresh(c credential) time.Time {
+	if getConfig().ReadOnly {
+		return nowFunc().AddDate(1, 0, 0)
+	}
 	now := nowFunc().UTC()
 	next := now.Add(refreshInterval)
 	if exp := c.sessionExpiry(); !exp.IsZero() {
@@ -1005,6 +1008,7 @@ func buildRefreshResponse(req pluginapi.AuthRefreshRequest, refreshed credential
 			Provider:         credentialProvider,
 			ID:               req.AuthID,
 			Label:            refreshed.label(),
+			Disabled:         disabledJSON(raw) || metadata["disabled"] == true,
 			StorageJSON:      raw,
 			Metadata:         metadata,
 			NextRefreshAfter: next,
@@ -1085,6 +1089,7 @@ func parseAuth(req pluginapi.AuthParseRequest) pluginapi.AuthParseResponse {
 			ID:               name,
 			FileName:         req.FileName,
 			Label:            label,
+			Disabled:         disabledJSON(req.RawJSON),
 			StorageJSON:      append([]byte(nil), req.RawJSON...),
 			Metadata:         metadata,
 			NextRefreshAfter: nextRefresh(c),

@@ -136,6 +136,12 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 	if err != nil {
 		return plan, pluginabi.NewError("invalid_auth", "invalid Doubao Work credential", http.StatusUnauthorized)
 	}
+	if disabledJSON(req.StorageJSON) {
+		return plan, pluginabi.NewError("disabled", "credential disabled", 403)
+	}
+	if err := guardQuota(c); err != nil {
+		return plan, err
+	}
 	modelName := trimModelPrefix(req.Model)
 	if modelName == "" {
 		return plan, pluginabi.NewError("invalid_request", "model is required", http.StatusBadRequest)
@@ -214,6 +220,7 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 	contentType := strings.ToLower(resp.Headers.Get("Content-Type"))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || (!strings.Contains(contentType, "text/event-stream") && !bytes.Contains(resp.Body, []byte("data:"))) {
 		f := classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
+		observeError(plan.Credential.UID, f.Status)
 		if f.CaptchaChallenge {
 			noteCaptchaChallenge(plan.AuthKey)
 		}
@@ -227,6 +234,7 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 	var reasoning strings.Builder
 	for _, ev := range events {
 		if ev.Err != nil {
+			observeError(plan.Credential.UID, ev.Err.Status)
 			if ev.Err.CaptchaChallenge {
 				noteCaptchaChallenge(plan.AuthKey)
 			}
@@ -352,6 +360,7 @@ func (p *streamPump) deliver(events []doubaoEvent) bool {
 			if ev.Err.CaptchaChallenge {
 				noteCaptchaChallenge(p.plan.AuthKey)
 			}
+			observeError(p.plan.Credential.UID, ev.Err.Status)
 			closeStreamErrHook(p.target, ev.Err.Message, decisionError(ev.Err))
 			return false
 		}
@@ -369,7 +378,7 @@ func (p *streamPump) finish() {
 	if !p.deliver(p.parser.flush()) {
 		return
 	}
-	if !p.parser.finished {
+	if !p.parser.finished || !p.parser.produced {
 		e := truncated()
 		closeStreamErrHook(p.target, e.Error(), e)
 		return
@@ -444,6 +453,7 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 		if f.CaptchaChallenge {
 			noteCaptchaChallenge(plan.AuthKey)
 		}
+		observeError(plan.Credential.UID, f.Status)
 		return nil, decisionError(f)
 	}
 
@@ -488,6 +498,7 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 				noteCaptchaChallenge(plan.AuthKey)
 			}
 			release()
+			observeError(plan.Credential.UID, ev.Err.Status)
 			return nil, decisionError(ev.Err)
 		}
 	}

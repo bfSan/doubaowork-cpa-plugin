@@ -1,0 +1,694 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Doubao Work · CPA</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f6f8fc;
+        --paper: #fff;
+        --ink: #182339;
+        --sub: #66728a;
+        --line: #dde4ee;
+        --brand: #205ad6;
+        --soft: #e9f1ff;
+        --good: #107854;
+        --bad: #b14a19;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #101722;
+          --paper: #192334;
+          --ink: #edf2ff;
+          --sub: #a2b1ca;
+          --line: #334056;
+          --brand: #92bbff;
+          --soft: #253956;
+          --good: #62dba8;
+          --bad: #ffb479;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        background: var(--bg);
+        color: var(--ink);
+        font:
+          14px/1.6 system-ui,
+          sans-serif;
+        margin: 0;
+      }
+      main {
+        max-width: 1160px;
+        padding: clamp(14px, 3vw, 38px);
+        margin: auto;
+      }
+      header,
+      .row,
+      nav {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      header {
+        margin-bottom: 24px;
+      }
+      img {
+        width: 43px;
+        border-radius: 13px;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 21px;
+        letter-spacing: -0.4px;
+      }
+      h2 {
+        font-size: 17px;
+      }
+      small,
+      .sub {
+        color: var(--sub);
+        font-size: 13px;
+      }
+      .push {
+        margin-left: auto;
+      }
+      button,
+      a,
+      input,
+      select {
+        background: var(--paper);
+        color: inherit;
+        line-height: 1.5;
+        font: inherit;
+        text-decoration: none;
+        border: 1px solid var(--line);
+        padding: 7px 13px;
+        border-radius: 8px;
+      }
+      button,
+      a {
+        cursor: pointer;
+      }
+      button:hover,
+      a:hover {
+        border-color: var(--brand);
+        color: var(--brand);
+      }
+      button.primary {
+        background: #205ad6;
+        color: white;
+        border-color: #205ad6;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+      button:focus-visible,
+      input:focus-visible,
+      select:focus-visible,
+      a:focus-visible {
+        outline: 2px solid var(--brand);
+        outline-offset: 2px;
+      }
+      input[type="password"] {
+        width: min(260px, 100%);
+      }
+      input[type="checkbox"] {
+        accent-color: var(--brand);
+      }
+      nav {
+        gap: 0;
+        border-bottom: 1px solid var(--line);
+        margin: 18px 0;
+      }
+      nav button {
+        border: 0;
+        border-radius: 0;
+        background: none;
+        padding: 10px 16px;
+        color: var(--sub);
+        border-bottom: 2px solid transparent;
+      }
+      nav button[aria-pressed="true"] {
+        border-color: var(--brand);
+        color: var(--brand);
+        font-weight: 650;
+      }
+      .box {
+        padding: 20px;
+        border: 1px solid var(--line);
+        background: var(--paper);
+        border-radius: 14px;
+        margin: 14px 0;
+      }
+      .scroller {
+        overflow: auto;
+      }
+      table {
+        font-size: 13px;
+        border-collapse: collapse;
+        width: 100%;
+        text-align: left;
+      }
+      th {
+        font-weight: 500;
+        color: var(--sub);
+        white-space: nowrap;
+      }
+      td,
+      th {
+        padding: 13px 10px;
+        border-bottom: 1px solid var(--line);
+        vertical-align: middle;
+      }
+      tr:last-child td {
+        border: 0;
+      }
+      td button {
+        padding: 4px 9px;
+        margin: 2px;
+        white-space: nowrap;
+      }
+      .ok {
+        color: var(--good);
+      }
+      .warn {
+        color: var(--bad);
+      }
+      code {
+        font:
+          12px ui-monospace,
+          monospace;
+        overflow-wrap: anywhere;
+      }
+      .row + p,
+      .row + small,
+      p + p {
+        margin-top: 9px;
+      }
+      #message {
+        min-height: 22px;
+        margin-top: 10px;
+        overflow-wrap: anywhere;
+      }
+      .empty {
+        padding: 34px;
+        text-align: center;
+        color: var(--sub);
+      }
+      label {
+        display: inline-flex;
+        gap: 6px;
+        align-items: center;
+      }
+      progress {
+        accent-color: var(--brand);
+        width: 112px;
+        display: block;
+        height: 10px;
+        margin-top: 4px;
+      }
+      .tag {
+        padding: 3px 9px;
+        background: var(--soft);
+        color: var(--brand);
+        border-radius: 6px;
+        font-size: 12px;
+      }
+      .nested {
+        padding-top: 14px;
+      }
+      details {
+        margin-top: 14px;
+      }
+      summary {
+        cursor: pointer;
+      }
+      @media (max-width: 550px) {
+        nav button {
+          padding: 8px 10px;
+        }
+        .box {
+          padding: 13px;
+        }
+        .push {
+          margin-left: 0;
+        }
+        td,
+        th {
+          padding: 9px 6px;
+        }
+        header .row {
+          width: 100%;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <img src="./doubaowork.png" alt="" />
+        <div>
+          <h1>Doubao Work</h1>
+          <small id="version">CPA 原生渠道</small>
+        </div>
+        <form id="connection" class="row push">
+          <input
+            aria-label="CPA 管理密钥"
+            type="password"
+            id="secret"
+            placeholder="CPA 管理密钥（仅本页）"
+            autocomplete="off"
+          /><button class="primary" id="connect">连接</button
+          ><button type="button" id="logout" hidden>断开</button>
+        </form>
+      </header>
+      <div id="message" role="status" aria-live="polite"></div>
+      <nav id="tabs" aria-label="功能"></nav>
+      <section id="view" aria-label="工作区">
+        <div class="box">
+          <h2>连接此 CPA 实例</h2>
+          <p class="sub">通过宿主管理接口读取数据。密钥不会写入浏览器存储；连接时不会生成对话或领取奖励。</p>
+        </div>
+      </section>
+    </main>
+    <script>
+      "use strict";
+      const get = (id) => document.getElementById(id),
+        root = "../../../../v0/management/plugins/doubaowork/";
+      const labels = {
+        ready: "已加载",
+        disabled: "手动禁用",
+        reauth_required: "需重新登录",
+        verification_required: "需人工验证",
+        quota_exhausted: "额度用尽",
+        unavailable: "宿主暂停",
+        cooldown: "临时冷却",
+        checked: "已签到",
+        already: "已领取",
+        no_campaign: "无可用活动",
+        unverified: "未验证，请回查",
+        persistence_error: "保存失败",
+        catalog_unavailable: "目录刷新失败",
+        quota_unavailable: "额度读取失败",
+        state_unavailable: "状态不可写",
+        ok: "完成",
+      };
+      let data = null,
+        tab = "账号",
+        selected = "",
+        key = "",
+        pending = false,
+        epoch = 0;
+      function node(tag, text, cls) {
+        const e = document.createElement(tag);
+        if (text !== undefined) e.textContent = text;
+        if (cls) e.className = cls;
+        return e;
+      }
+      const box = (cls, ...items) => {
+        const e = node("div", undefined, cls);
+        e.append(...items);
+        return e;
+      };
+      const btn = (label, fn, disabled = false, cls = "") => {
+        const b = node("button", label, cls);
+        b.type = "button";
+        b.disabled = disabled;
+        b.onclick = fn;
+        return b;
+      };
+      const value = (t) =>
+        !t || t.startsWith("0001-")
+          ? "未知"
+          : new Date(t).toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" });
+      function signal(msg, error = false) {
+        get("message").textContent = msg;
+        get("message").className = error ? "warn" : "sub";
+      }
+      function grid(names, rows) {
+        if (!rows.length) return box("empty", node("span", "暂无记录"));
+        const table = node("table"),
+          head = table.createTHead().insertRow(),
+          body = table.createTBody();
+        for (const n of names) head.append(node("th", n));
+        for (const cells of rows) {
+          const row = body.insertRow();
+          for (const el of cells) row.insertCell().append(el ?? "未知");
+        }
+        return box("scroller", table);
+      }
+      async function api(action, body) {
+        const headers = { Accept: "application/json" };
+        if (key) headers.Authorization = "Bearer " + key;
+        if (body) headers["Content-Type"] = "application/json";
+        const r = await fetch(root + action, {
+          headers,
+          method: body ? "POST" : "GET",
+          body: body ? JSON.stringify(body) : undefined,
+          credentials: "same-origin",
+          cache: "no-store",
+          redirect: "error",
+        });
+        if (!r.ok) {
+          if (r.status === 401 || r.status === 403) throw Error("管理鉴权失败或实例为只读，请检查管理密钥。");
+          if (r.status === 422) throw Error("导入未全部完成，请刷新账号后检查文件格式。");
+          throw Error("管理接口错误 " + r.status + "，请检查配置后刷新。");
+        }
+        return r.json();
+      }
+      async function run(action, body) {
+        if (pending) return;
+        pending = true;
+        const stamp = epoch;
+        get("view").inert = true;
+        get("connect").disabled = true;
+        signal("正在读取…");
+        try {
+          let message = "已同步 · 上海时间 " + value(new Date().toISOString());
+          if (action) {
+            const r = await api(action, body);
+            if (stamp !== epoch) return;
+            if (action === "settings")
+              message = "已保存。模型的执行限制立即生效，CPA 展示目录在宿主重新注册时同步。";
+            else if (action === "import")
+              message = "已新增 " + r.added + " 个，跳过已有账号 " + r.skipped + " 个。";
+            else
+              message = Object.entries(r)
+                .map(([id, s]) => id.slice(0, 6) + " · " + (labels[s] || "未确认"))
+                .join("　");
+          }
+          const next = await api("snapshot");
+          if (stamp !== epoch) return;
+          data = next;
+          get("secret").hidden = true;
+          get("connect").textContent = "刷新";
+          get("logout").hidden = false;
+          signal(message);
+          render();
+        } catch (e) {
+          if (stamp === epoch) signal(e.message || "连接失败", true);
+        } finally {
+          pending = false;
+          get("view").inert = false;
+          get("connect").disabled = false;
+        }
+      }
+      get("connection").onsubmit = (e) => {
+        e.preventDefault();
+        if (!data) {
+          key = get("secret").value.trim();
+          get("secret").value = "";
+        }
+        run();
+      };
+      get("logout").onclick = () => {
+        epoch++;
+        key = "";
+        data = null;
+        location.reload();
+      };
+      function choose(a) {
+        const select = node("select");
+        select.setAttribute("aria-label", "选择账号");
+        for (const row of data.accounts) {
+          const opt = node("option", row.label);
+          opt.value = row.id;
+          select.append(opt);
+        }
+        select.value = a.id;
+        select.onchange = () => {
+          selected = select.value;
+          render();
+        };
+        return select;
+      }
+      function go(a, name) {
+        selected = a.id;
+        tab = name;
+        render();
+      }
+      function save(patch) {
+        run("settings", { settings: { ...data.settings, ...patch } });
+      }
+      function render() {
+        const view = get("view"),
+          nav = get("tabs"),
+          all = data.accounts,
+          ro = data.read_only,
+          p = data.settings;
+        const a = all.find((x) => x.id === selected) || all[0];
+        get("version").textContent =
+          "v" + data.version + "  /  " + (ro ? "只读模式" : "每账号并发 " + data.concurrency);
+        nav.replaceChildren();
+        view.replaceChildren();
+        for (const name of ["账号", "额度", "模型", "签到", "设置"]) {
+          const b = btn(name, () => {
+            tab = name;
+            render();
+          });
+          b.setAttribute("aria-pressed", String(tab === name));
+          nav.append(b);
+        }
+        const title = node("h2", tab),
+          actions = box("row push"),
+          pane = box("box", box("row", title, actions));
+        view.append(pane);
+        if (tab === "账号") {
+          title.textContent = "已接入账号 · " + all.length;
+          if (!ro) {
+            const login = node("a", "扫码登录");
+            login.href = "./login";
+            login.target = "_blank";
+            login.rel = "noopener noreferrer";
+            const file = node("input");
+            file.type = "file";
+            file.multiple = true;
+            file.hidden = true;
+            file.accept = ".json";
+            file.onchange = async () => {
+              try {
+                const records = [];
+                let bytes = 0;
+                for (const f of file.files) {
+                  bytes += f.size;
+                  if (bytes > 2 * 1024 * 1024) throw Error();
+                  const x = JSON.parse(await f.text());
+                  records.push(...(Array.isArray(x) ? x : [x]));
+                }
+                if (!records.length || records.length > 40) throw Error();
+                if (confirm("向当前 CPA 导入 " + records.length + " 条凭证？同账号将跳过。"))
+                  await run("import", { records });
+              } catch {
+                signal("仅支持合计 2 MiB 以内的 1–40 条 Doubao Work JSON 凭证。", true);
+              } finally {
+                file.value = "";
+              }
+            };
+            actions.append(
+              file,
+              btn("批量导入", () => file.click()),
+              login,
+            );
+          }
+          pane.append(
+            grid(
+              ["账号标识", "状态", "会话到期（上海）", "模型", "操作"],
+              all.map((x) => [
+                node("strong", x.label),
+                node("span", labels[x.state] || "未验证", x.state === "ready" ? "ok" : "warn"),
+                value(x.expires),
+                x.models.length + " 个",
+                box(
+                  "row",
+                  btn("额度", () => go(x, "额度")),
+                  btn("模型", () => go(x, "模型")),
+                  btn(
+                    x.disabled ? "启用" : "禁用",
+                    () => {
+                      if (confirm("确认更改 " + x.label + " 的使用状态？"))
+                        run("status", { ids: [x.id], disabled: !x.disabled });
+                    },
+                    ro,
+                  ),
+                ),
+              ]),
+            ),
+          );
+          pane.append(
+            node(
+              "p",
+              "账号以短标识显示，不展示原始 UID。已加载仅表示 CPA 识别了凭证，不等同于上游会话有效。",
+              "sub",
+            ),
+          );
+          return;
+        }
+        if (tab === "设置") {
+          const auto = node("input");
+          auto.type = "checkbox";
+          auto.checked = p.auto;
+          const hour = node("select");
+          for (let i = 0; i < 24; i++) {
+            const o = node("option", String(i).padStart(2, "0") + ":00");
+            o.value = i;
+            hour.append(o);
+          }
+          hour.value = p.hour;
+          const lab = node("label");
+          lab.append(auto, "每日签到 · 上海时间");
+          auto.disabled = hour.disabled = ro;
+          actions.append(
+            btn(
+              "保存设置",
+              () => {
+                if (!auto.checked || p.auto || confirm("开启后将为符合条件的账号自动签到，确定？"))
+                  save({ auto: auto.checked, hour: Number(hour.value) });
+              },
+              ro,
+              "primary",
+            ),
+          );
+          pane.append(
+            box("row nested", lab, hour),
+            node("p", "默认关闭。开启后按账号和日期记录领取结果，重启不补发结果不确定的请求。", "sub"),
+            node("p", "模型偏好对本插件所有账号生效，不能扩大 CPA 授权。并发和代理由宿主配置。", "sub"),
+          );
+          return;
+        }
+        if (!a) {
+          pane.append(node("p", "请先接入账号。", "empty"));
+          return;
+        }
+        if (tab === "签到") {
+          const ids = all.filter((x) => !x.disabled).map((x) => x.id);
+          const claim = (ids) => {
+            if (confirm("将对 " + ids.length + " 个账号发起真实签到，确认继续？"))
+              run("checkin", { ids, confirm: true });
+          };
+          actions.append(btn("批量签到", () => claim(ids), ro || !ids.length));
+          pane.append(
+            node(
+              "p",
+              "上海日期 " +
+                data.today +
+                " · 自动签到" +
+                (p.auto ? "已开启" : "已关闭") +
+                " · 成功仅以上游明确确认为准。",
+              "sub",
+            ),
+            grid(
+              ["账号", "最近日期", "结果", "操作"],
+              all.map((x) => [
+                x.label,
+                x.checkin.date || "—",
+                labels[x.checkin.result] || "未验证",
+                btn("签到", () => claim([x.id]), ro || x.disabled || x.checkin.date === data.today),
+              ]),
+            ),
+          );
+          return;
+        }
+        actions.append(choose(a));
+        if (tab === "额度") {
+          const u = a.usage,
+            q = u.quota || {},
+            rows = [];
+          actions.append(btn("查询额度", () => run("usage", { ids: [a.id] }), a.disabled, "primary"));
+          pane.append(
+            node(
+              "p",
+              "来源：订阅摘要、套餐及活动卡 · " +
+                value(u.quota_at) +
+                (u.quota_stale ? "（上次刷新失败）" : ""),
+              "sub",
+            ),
+            node("p", "套餐：" + (q.subscription?.plan || "未知") + "　到期：" + value(u.plan_expires)),
+          );
+          for (const g of q.groups || [])
+            for (const b of g.buckets || []) {
+              const m = node("progress");
+              m.max = 1;
+              m.value = b.remainingFraction;
+              const note = node("span", b.description || "未知");
+              if (b.description?.includes("/") || b.description?.includes("%")) note.append(m);
+              rows.push([b.window, note, value(b.resetTime)]);
+            }
+          pane.append(
+            grid(["额度窗口", "可用量", "重置 / 到期（上海）"], rows),
+            node(
+              "p",
+              "未返回的额度视为未知。确认总额耗尽后暂停；重新查询确认恢复后，仅解除本插件的额度暂停。",
+              "sub",
+            ),
+          );
+          return;
+        }
+        actions.append(
+          btn("同步目录", () => run("catalog", { ids: [a.id] }), a.disabled, "primary"),
+          btn(
+            "恢复默认",
+            () => {
+              if (confirm("恢复所有账号的默认显示和顺序？")) save({ order: [], hidden: [] });
+            },
+            ro,
+          ),
+        );
+        pane.append(
+          node(
+            "p",
+            a.source +
+              " · " +
+              value(a.catalog_at) +
+              (a.stale ? " · 过期或未获取" : "") +
+              (a.catalog_error ? " · 读取失败，未补入静态模型" : ""),
+            a.stale ? "warn" : "sub",
+          ),
+        );
+        const order = a.models.map((m) => m.id),
+          shift = (i, d) => {
+            const j = i + d;
+            [order[i], order[j]] = [order[j], order[i]];
+            save({ order: order.concat((p.order || []).filter((x) => !order.includes(x))) });
+          };
+        pane.append(
+          grid(
+            ["模型 / 上游键", "上下文", "推理档位", "倍率", "可见性", "顺序"],
+            a.models.map((m, i) => [
+              box("", node("strong", m.id), node("br"), node("code", m.key + (m.vision ? " · 图文" : ""))),
+              m.context?.toLocaleString() || "未知",
+              (m.efforts || []).join(" / ") || "未知",
+              m.multiplier || "未知",
+              btn(
+                m.excluded ? "配置排除" : m.hidden ? "恢复" : "隐藏",
+                () =>
+                  save({
+                    hidden: m.hidden ? p.hidden.filter((x) => x !== m.id) : [...(p.hidden || []), m.id],
+                  }),
+                ro || m.excluded,
+              ),
+              box(
+                "row",
+                btn("上移", () => shift(i, -1), ro || i === 0),
+                btn("下移", () => shift(i, 1), ro || i === order.length - 1),
+              ),
+            ]),
+          ),
+        );
+        pane.append(
+          node("p", "隐藏立即限制执行。最终可见顺序和权限由 CPA 决定；目录变化需等待宿主重新注册。", "sub"),
+        );
+      }
+    </script>
+  </body>
+</html>

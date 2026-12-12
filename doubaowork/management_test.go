@@ -1,0 +1,285 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+)
+
+func testStore(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "private")
+	if err := configure([]byte("state_dir: " + dir)); err != nil {
+		t.Fatal(err)
+	}
+	clear := func() {
+		accountsRuntime.Lock()
+		accountsRuntime.byKey = map[string]accountObservation{}
+		accountsRuntime.Unlock()
+		clearModelCache()
+	}
+	clear()
+	t.Cleanup(func() { stopWorker(); clear(); _ = configure(nil) })
+	return dir
+}
+func testControl(t *testing.T, files map[string][]byte) control {
+	return control{call: func(m string, v, res any) error {
+		switch m {
+		case "host.auth.list":
+			out := []pluginapi.HostAuthFileEntry{{Name: "outside.json", AuthIndex: "other", Provider: "other"}}
+			for k := range files {
+				out = append(out, pluginapi.HostAuthFileEntry{AuthIndex: k, Provider: credentialProvider, Name: k})
+			}
+			raw, _ := json.Marshal(map[string]any{"files": out})
+			return json.Unmarshal(raw, res)
+		case "host.auth.get":
+			k := v.(map[string]string)["auth_index"]
+			if _, ok := files[k]; !ok {
+				t.Fatal("foreign account read")
+			}
+			b, _ := json.Marshal(map[string]any{"name": k, "json": json.RawMessage(files[k])})
+			return json.Unmarshal(b, res)
+		case "host.auth.save":
+			req := v.(map[string]any)
+			files[req["name"].(string)] = req["json"].(json.RawMessage)
+			return nil
+		default:
+			t.Fatalf("unexpected method %s", m)
+			return nil
+		}
+	}}
+}
+func TestNoAccountMutationOrSecretsInPanel(t *testing.T) {
+	dir := testStore(t)
+	c := testCredential()
+	raw, _ := json.Marshal(c)
+	var kv map[string]any
+	_ = json.Unmarshal(raw, &kv)
+	kv["disabled"] = true
+	kv["arbitrary"] = "keep"
+	kv["proxy_url"] = "secret-via-proxy"
+	old, _ := json.Marshal(kv)
+	files := map[string][]byte{"legacy.json": old}
+	ctl := testControl(t, files)
+	p := parseAuth(pluginapi.AuthParseRequest{FileName: "legacy.json", RawJSON: old})
+	if !p.Handled || !p.Auth.Disabled || p.Auth.ID != "legacy.json" || string(files["legacy.json"]) != string(old) {
+		t.Fatal("legacy parse")
+	}
+	login, e := ctl.mergeLogin(authFor(c))
+	if e != nil || !login.Disabled || login.FileName != "legacy.json" || login.Metadata["arbitrary"] != "keep" {
+		t.Fatal("QR overwrite")
+	}
+	other := c
+	other.UID = "synthetic-b"
+	fresh, _ := json.Marshal(other)
+	added, skipped, e := ctl.importNew([]json.RawMessage{raw, fresh, fresh})
+	if e != nil || added != 1 || skipped != 2 || string(files["legacy.json"]) != string(old) || len(files) != 2 {
+		t.Fatal("duplicate import")
+	}
+	if _, e := os.Stat(dir); !os.IsNotExist(e) {
+		t.Fatal("unexpected state write")
+	}
+	r := ctl.manage(pluginapi.ManagementRequest{Method: "GET", Path: managementRoot + "snapshot"})
+	if r.StatusCode != 200 || !strings.Contains(string(r.Body), "disabled") {
+		t.Fatal("missing disabled flag")
+	}
+	for _, s := range []string{c.UID, c.Name, c.DeviceID, "sessionid", "sess-val-1", "proxy_url", "secret-via-proxy", "legacy.json", "synthetic-b"} {
+		if strings.Contains(string(r.Body), s) {
+			t.Fatal("credential leaked")
+		}
+	}
+	if ctl.manage(pluginapi.ManagementRequest{Method: "GET", Path: resourcePrefix + "/snapshot"}).StatusCode != 404 {
+		t.Fatal("public admin route")
+	}
+	r = ctl.manage(pluginapi.ManagementRequest{Method: "POST", Path: managementRoot + "status", Body: []byte(fmt.Sprintf(`{"ids":["%s"],"disabled":false}`, accountKey(c.UID)))})
+	if r.StatusCode != 200 || disabledJSON(files["legacy.json"]) || !strings.Contains(string(files["legacy.json"]), `"arbitrary":"keep"`) {
+		t.Fatal("explicit enable destroyed metadata")
+	}
+}
+func TestCheckinReservationScheduleAndRestart(t *testing.T) {
+	dir := testStore(t)
+	c := testCredential()
+	raw, _ := json.Marshal(c)
+	a := localAccount{raw: raw, c: c}
+	ctl := testControl(t, map[string][]byte{"check.json": raw})
+	var sent atomic.Int32
+	now := time.Now().In(shanghai).AddDate(0, 0, -2)
+	now = time.Date(now.Year(), now.Month(), now.Day(), 9, 1, 0, 0, shanghai).UTC()
+	ctl.sender = fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if !strings.Contains(req.URL, checkinPath) {
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{}}`)}, nil
+		}
+		n := sent.Add(1)
+		if n == 2 {
+			return pluginapi.HTTPResponse{}, errors.New("unknown")
+		}
+		return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"checked_in":true}}`)}, nil
+	})
+	runDue(ctl, now, nil)
+	if sent.Load() != 0 {
+		t.Fatal("default auto check-in")
+	}
+	if err := updatePolicy(func(j *journal) bool { j.Settings.Auto = true; return true }); err != nil {
+		t.Fatal(err)
+	}
+	runDue(ctl, now.Add(-time.Hour), nil)
+	if sent.Load() != 0 {
+		t.Fatal("wrong timezone")
+	}
+	runDue(ctl, now, nil)
+	if sent.Load() != 1 {
+		t.Fatal("missed scheduled call")
+	}
+	if err := loadJournal(dir); err != nil {
+		t.Fatal(err)
+	}
+	if claim(a, ctl.sender, now) != "checked" || sent.Load() != 1 {
+		t.Fatal("reissued after restart")
+	}
+	later := now.Add(24 * time.Hour)
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			if claim(a, ctl.sender, later) != "unverified" {
+				t.Error("false success on ambiguous response")
+			}
+		})
+	}
+	wg.Wait()
+	if sent.Load() != 2 {
+		t.Fatal("overlapping calls")
+	}
+	if err := loadJournal(dir); err != nil {
+		t.Fatal(err)
+	}
+	runDue(ctl, later, nil)
+	if sent.Load() != 2 {
+		t.Fatal("retried ambiguous action")
+	}
+	p := filepath.Join(dir, "policy.json")
+	st, err := os.Stat(p)
+	if err != nil || st.Mode().Perm() != 0600 {
+		t.Fatal("insecure receipts")
+	}
+	b, _ := os.ReadFile(p)
+	if strings.Contains(string(b), c.UID) || strings.Contains(string(b), "sessionid") {
+		t.Fatal("leaked credential")
+	}
+	a.entry.Disabled = true
+	if claim(a, ctl.sender, later.Add(24*time.Hour)) != "disabled" {
+		t.Fatal("disabled account checked in")
+	}
+}
+func TestNoFalseCheckinSuccess(t *testing.T) {
+	testStore(t)
+	for i, tc := range []struct {
+		status       int
+		body, expect string
+	}{{200, `{"code":0,"data":{"idempotent":true}}`, "already"}, {200, `{"data":{"checked_in":true}}`, "unverified"}, {500, `{"code":0,"data":{"checked_in":true}}`, "unverified"}, {200, `{"code":710010702}`, "no_campaign"}, {200, `{"code":0,"msg":"已签到"}`, "unverified"}} {
+		c := testCredential()
+		c.UID = fmt.Sprint("check-", i)
+		b, _ := json.Marshal(c)
+		got := claim(localAccount{raw: b, c: c}, fakeSender(func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			return pluginapi.HTTPResponse{StatusCode: tc.status, Body: []byte(tc.body)}, nil
+		}), time.Now())
+		if got != tc.expect {
+			t.Fatalf("%d: %s", i, got)
+		}
+	}
+}
+func TestQuotaPauseRecoveryPerAccount(t *testing.T) {
+	dir := testStore(t)
+	a, b := testCredential(), testCredential()
+	b.UID = "other"
+	q := pluginapi.QuotaFetchResponse{}
+	observeBalance(a.UID, q, doubaoQuotaSummaryData{QuotaRemainingAmount: json.RawMessage(`"0"`)})
+	if guardQuota(a) == nil || guardQuota(b) != nil {
+		t.Fatal("quota not isolated")
+	}
+	if loadJournal(dir) != nil || !policySnapshot().Paused[accountKey(a.UID)] {
+		t.Fatal("pause not persisted")
+	}
+	observeBalance(a.UID, q, doubaoQuotaSummaryData{})
+	if guardQuota(a) == nil {
+		t.Fatal("unknown was counted as recovery")
+	}
+	if len(normalizeDoubaoQuota(doubaoQuotaSummaryData{}, doubaoQuotaOverviewData{}, nil).Groups) > 0 {
+		t.Fatal("invented zero balance")
+	}
+	observeBalance(a.UID, q, doubaoQuotaSummaryData{QuotaRemainingAmount: json.RawMessage(`"7"`)})
+	if guardQuota(a) != nil || policySnapshot().Paused[accountKey(a.UID)] {
+		t.Fatal("not recovered")
+	}
+}
+func TestCatalogIsolationStaleAndOrder(t *testing.T) {
+	dir := testStore(t)
+	a, b := testCredential(), testCredential()
+	b.UID = "other"
+	seeds := fallbackModels()
+	storeList(a.UID, seeds)
+	sender := fakeSender(func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		return pluginapi.HTTPResponse{StatusCode: 503}, nil
+	})
+	if len(fetchModels(sender, b)) > 0 {
+		t.Fatal("borrowed catalog")
+	}
+	list, _ := reloadModels(sender, a)
+	if len(list) != len(seeds) || !modelCache[a.UID].stale {
+		t.Fatal("missing stale catalog")
+	}
+	if updatePolicy(func(j *journal) bool {
+		j.Settings.Order = []string{seeds[3].ID}
+		j.Settings.Hidden = []string{seeds[0].ID}
+		return true
+	}) != nil || loadJournal(dir) != nil {
+		t.Fatal("cannot persist settings")
+	}
+	storeList(a.UID, seeds)
+	list = fetchModels(sender, a)
+	if list[0].ID != seeds[3].ID || len(list) != len(seeds)-1 {
+		t.Fatal("bad sort or visibility")
+	}
+	denied := fakeSender(func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		return pluginapi.HTTPResponse{StatusCode: 403}, nil
+	})
+	if m, _ := reloadModels(denied, a); len(m) != 0 {
+		t.Fatal("served stale after access revoked")
+	}
+	if len(fetchModels(sender, a)) != 0 {
+		t.Fatal("revocation cleared by transport failure")
+	}
+}
+func TestResourceAndReadOnlyGuards(t *testing.T) {
+	dir := testStore(t)
+	if err := configure([]byte("state_dir: " + dir + "\nread_only: true")); err != nil {
+		t.Fatal(err)
+	}
+	r, err := handleManagementResource(pluginapi.ManagementRequest{Method: "GET", Path: resourcePrefix + "/panel"})
+	if err != nil || r.StatusCode != 200 || !strings.Contains(r.Headers.Get("Content-Security-Policy"), "connect-src 'self'") {
+		t.Fatal("panel resource")
+	}
+	for _, name := range []string{"localStorage", "sessionStorage", "innerHTML", "https://", "cli-proxy-auth"} {
+		if strings.Contains(string(r.Body), name) {
+			t.Fatal("unsafe frontend")
+		}
+	}
+	for _, action := range []string{"status", "import", "settings", "checkin"} {
+		if (control{}).manage(pluginapi.ManagementRequest{Path: managementRoot + action, Method: "POST", Body: []byte(`{}`)}).StatusCode != 403 {
+			t.Fatal("read-only write allowed")
+		}
+	}
+	for _, action := range []string{"auth.refresh", "auth.login.start", "auth.login.poll"} {
+		if _, err := handleMethod(action, nil); statusOf(err) != 403 {
+			t.Fatal("read-only upstream mutation allowed")
+		}
+	}
+}

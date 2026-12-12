@@ -10,6 +10,8 @@ import (
 )
 
 type config struct {
+	StateDir string `yaml:"state_dir"`
+	ReadOnly bool   `yaml:"read_only"`
 	// MaxConcurrency bounds simultaneous chat requests per credential.
 	// Doubao Work triggers risk controls on parallel conversations per account,
 	// so the default is 1.
@@ -73,6 +75,9 @@ func configure(raw []byte) error {
 			}
 		}
 		c.ExcludeModels = cleaned
+	}
+	if err := loadJournal(c.StateDir); err != nil {
+		return err
 	}
 	configMu.Lock()
 	currentConfig = c
