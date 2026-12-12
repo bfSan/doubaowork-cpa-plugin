@@ -13,7 +13,6 @@ import (
 type doubaoEvent struct {
 	Content   string
 	Reasoning string
-	ConvID    string
 	Done      bool
 	Err       *upstreamFailure
 }
@@ -35,12 +34,14 @@ type lastChunkCtx struct {
 // (SSE_ACK, FULL_MSG_NOTIFY, STREAM_MSG_NOTIFY, STREAM_CHUNK, CHUNK_DELTA,
 // SSE_REPLY_END, STREAM_ERROR, gateway-error) into text/reasoning deltas.
 type doubaoEvents struct {
-	buf            []byte
-	blocks         map[string]*trackedBlock
-	lastChunk      *lastChunkCtx
-	conversationID string
-	finished       bool
-	produced       bool
+	buf              []byte
+	blocks           map[string]*trackedBlock
+	lastChunk        *lastChunkCtx
+	conversationID   string
+	ackLocalID       string
+	keepConversation bool
+	finished         bool
+	produced         bool
 }
 
 func newDoubaoEvents() *doubaoEvents {
@@ -120,6 +121,9 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 	if eventName == "gateway-error" {
 		return []doubaoEvent{{Err: classifyUpstreamBody(http.StatusBadGateway, []byte(dataStr))}}
 	}
+	if eventName == "SSE_ACK" && (dataStr == "" || p.conversationID != "" || p.produced || p.finished) {
+		p.keepConversation = true
+	}
 	if dataStr == "" {
 		return nil
 	}
@@ -138,6 +142,7 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 		} `json:"msg_finish_attr"`
 		AckMeta *struct {
 			ConversationID string `json:"conversation_id"`
+			LocalID        string `json:"local_conversation_id"`
 		} `json:"ack_client_meta"`
 		ConversationID string `json:"conversation_id"`
 		Meta           *struct {
@@ -157,6 +162,9 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 		Text string `json:"text"`
 	}
 	if err := json.Unmarshal([]byte(dataStr), &envelope); err != nil {
+		if eventName == "SSE_ACK" {
+			p.keepConversation = true
+		}
 		if eventName == "CHUNK_DELTA" || eventName == "STREAM_CHUNK" || eventName == "SSE_REPLY_END" {
 			return []doubaoEvent{{Err: &upstreamFailure{Code: "stream_truncated", Status: 502, Message: "invalid upstream event"}}}
 		}
@@ -167,21 +175,26 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 	}
 
 	var out []doubaoEvent
-	// Capture conversation_id as early as possible for this response only.
-	convID := firstNonEmpty(envelope.ConversationID)
-	if convID == "" && envelope.AckMeta != nil {
-		convID = strings.TrimSpace(envelope.AckMeta.ConversationID)
-	}
-	if convID == "" && envelope.Meta != nil {
-		convID = strings.TrimSpace(envelope.Meta.ConversationID)
-	}
-	if convID != "" && p.conversationID == "" {
-		p.conversationID = convID
-		out = append(out, doubaoEvent{ConvID: convID})
-	}
-
 	if eventName == "STREAM_ERROR" || envelope.ErrorCode != 0 || envelope.Code != 0 || (envelope.ErrorDetails != nil && envelope.ErrorDetails.HasError) {
 		return append(out, doubaoEvent{Err: classifyUpstreamBody(http.StatusBadGateway, []byte(dataStr))})
+	}
+	// Only a creation ACK can supply a deletion target. Other IDs can veto it.
+	if eventName == "SSE_ACK" {
+		if envelope.AckMeta == nil || envelope.AckMeta.ConversationID == "" {
+			p.keepConversation = true
+		} else {
+			p.conversationID = envelope.AckMeta.ConversationID
+			p.ackLocalID = envelope.AckMeta.LocalID
+		}
+	}
+	checkID := func(id string) {
+		if id != "" && id != p.conversationID {
+			p.keepConversation = true
+		}
+	}
+	checkID(envelope.ConversationID)
+	if envelope.Meta != nil {
+		checkID(envelope.Meta.ConversationID)
 	}
 
 	switch eventName {
@@ -206,10 +219,7 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 			Content        json.RawMessage `json:"content"`
 		}
 		if json.Unmarshal(envelope.Message, &msg) == nil {
-			if msg.ConversationID != "" && p.conversationID == "" {
-				p.conversationID = msg.ConversationID
-				out = append(out, doubaoEvent{ConvID: msg.ConversationID})
-			}
+			checkID(msg.ConversationID)
 			if msg.UserType == 2 {
 				blocks := extractBlocks(msg.ContentBlock, msg.Content)
 				out = append(out, p.applyBlocks(msg.MessageID, blocks, 2)...)

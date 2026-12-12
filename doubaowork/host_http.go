@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -21,6 +24,27 @@ func (s cpaSender) Do(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error)
 		return out, fmt.Errorf("upstream transport failed")
 	}
 	return out, nil
+}
+
+func postWebJSON(sender httpSender, c credential, path string, body any, now time.Time) ([]byte, error) {
+	endpoint := webHost + path + "?" + c.webQueryParams().Encode()
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := sender.Do(pluginapi.HTTPRequest{
+		Method:  "POST",
+		URL:     endpoint,
+		Headers: c.webHeaders(endpoint, map[string]string{"Content-Type": "application/json"}, now),
+		Body:    payload,
+	})
+	if err != nil {
+		return nil, errors.New("transport failed")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
+	}
+	return resp.Body, nil
 }
 
 // upstreamFailure describes a classified Doubao upstream error so both buffered

@@ -105,7 +105,7 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
 	}
 	now := nowFunc()
 	read := func(path string, body any, target any) error {
-		raw, err := quotaCall(sender, c, path, body, now)
+		raw, err := postWebJSON(sender, c, path, body, now)
 		if err == nil {
 			var env struct {
 				Code      *int            `json:"code"`
@@ -202,24 +202,6 @@ func balanceState(s doubaoQuotaSummaryData, now time.Time) (bool, bool) {
 		return total == 0, true
 	}
 	return full && !available, full != available
-}
-
-func quotaCall(sender httpSender, c credential, path string, body any, now time.Time) ([]byte, error) {
-	endpoint := webHost + path + "?" + c.webQueryParams().Encode()
-	payload, _ := json.Marshal(body)
-	resp, err := sender.Do(pluginapi.HTTPRequest{
-		Method:  "POST",
-		URL:     endpoint,
-		Headers: c.webHeaders(endpoint, map[string]string{"Content-Type": "application/json"}, now),
-		Body:    payload,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("transport failed")
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
-	}
-	return resp.Body, nil
 }
 
 func normalizeDoubaoQuota(summary doubaoQuotaSummaryData, overview doubaoQuotaOverviewData, cards []doubaoCard) pluginapi.QuotaFetchResponse {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -101,7 +102,7 @@ func TestDoubaoSSEParser(t *testing.T) {
 	}
 }
 
-func TestExecuteBufferedWithoutDeletingHistory(t *testing.T) {
+func TestExecuteBufferedIgnoresInvalidConversationID(t *testing.T) {
 	t.Cleanup(func() {
 		clearModelCache()
 	})
@@ -161,6 +162,82 @@ func TestExecuteBufferedWithoutDeletingHistory(t *testing.T) {
 	}
 }
 
+func TestCleanupOnlyForNewAcknowledgedCompletedConversation(t *testing.T) {
+	const ack = "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"38453576668627970\"}}\n\n"
+	const text = "event: CHUNK_DELTA\ndata: {\"text\":\"answer\"}\n\n"
+	const done = "event: SSE_REPLY_END\ndata: {\"end_type\":3}\n\n"
+	const brief = "event: SSE_REPLY_END\ndata: {\"end_type\":1,\"msg_finish_attr\":{\"brief\":\"answer\"}}\n\n"
+	const other = "event: FULL_MSG_NOTIFY\ndata: {\"message\":{\"conversation_id\":\"123\"}}\n\n"
+	for _, tc := range []struct {
+		name, response        string
+		wantDelete, wantError bool
+	}{
+		{"success", ack + text + done, true, false},
+		{"echo", strings.Replace(ack, `"conversation_id"`, `"local_conversation_id":"LOCAL","conversation_id"`, 1) + brief, true, false},
+		{"delete transport failed", ack + brief, true, false},
+		{"read only", ack + brief, false, false},
+		{"wrong local id", strings.Replace(ack, `"conversation_id"`, `"local_conversation_id":"local_other","conversation_id"`, 1) + brief, false, false},
+		{"message only", other + brief, false, false},
+		{"not ack", strings.Replace(ack, "SSE_ACK", "message", 1) + brief, false, false},
+		{"untrusted top level", "event: SSE_ACK\ndata: {\"conversation_id\":\"123\"}\n\n" + brief, false, false},
+		{"conflict", ack + other + brief, false, false},
+		{"conflict in metadata", ack + "event: message\ndata: {\"meta\":{\"conversation_id\":\"456\"}}\n\n" + brief, false, false},
+		{"duplicate", ack + ack + brief, false, false},
+		{"late", text + ack + done, false, false},
+		{"truncated", ack + text, false, true},
+		{"empty", ack + done, false, true},
+		{"upstream error", ack + text + "event: STREAM_ERROR\ndata: {}\n\n" + done, false, true},
+		{"invalid JSON output", ack + text + done, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := testStore(t)
+			if tc.name == "read only" {
+				if err := configure([]byte("state_dir: " + dir + "\nread_only: true")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := testCredential()
+			cred, _ := json.Marshal(c)
+			storeList(c.UID, fallbackModels())
+			payload := `{"messages":[{"role":"user","content":"test"}],"conversation_id":"123"}`
+			if tc.name == "invalid JSON output" {
+				payload = `{"messages":[{"role":"user","content":"test"}],"response_format":{"type":"json_object"}}`
+			}
+			generations, deletes := 0, 0
+			sender := fakeSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				if strings.HasPrefix(r.URL, webHost+chatCompletionPath+"?") {
+					generations++
+					var b struct {
+						Meta    map[string]any `json:"client_meta"`
+						Options map[string]any `json:"option"`
+					}
+					if json.Unmarshal(r.Body, &b) != nil || b.Meta["conversation_id"] != "" || b.Options["need_create_conversation"] != true {
+						t.Fatal("not an isolated conversation")
+					}
+					local, _ := b.Meta["local_conversation_id"].(string)
+					if !strings.HasPrefix(local, "local_") {
+						t.Fatal("missing local id")
+					}
+					return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(strings.ReplaceAll(tc.response, "LOCAL", local))}, nil
+				}
+				deletes++
+				if generations != 1 || r.Method != "POST" || r.URL != webHost+"/im/conversation/batch_del_user_conv?"+c.webQueryParams().Encode() ||
+					!strings.Contains(r.Headers.Get("Cookie"), "sessionid=sess-val-1") || string(r.Body) != `{"cmd":4171,"conversation_id_list":["38453576668627970"],"conversation_type":3}` {
+					t.Fatal("wrong cleanup request or credential")
+				}
+				if tc.name == "delete transport failed" {
+					return pluginapi.HTTPResponse{}, errors.New("offline")
+				}
+				return pluginapi.HTTPResponse{StatusCode: 503}, nil
+			})
+			r, err := execute(pluginapi.ExecutorRequest{Model: "doubao-auto", StorageJSON: cred, Payload: []byte(payload)}, sender)
+			if (err != nil) != tc.wantError || generations != 1 || (deletes == 1) != tc.wantDelete || deletes > 1 || err == nil && !strings.Contains(string(r.Payload), "answer") {
+				t.Fatalf("generated=%d deleted=%d err=%v", generations, deletes, err)
+			}
+		})
+	}
+}
+
 func TestExecuteStreamingAndCleanup(t *testing.T) {
 	t.Cleanup(func() {
 		clearModelCache()
@@ -177,7 +254,7 @@ func TestExecuteStreamingAndCleanup(t *testing.T) {
 	credRaw, _ := json.Marshal(c)
 
 	chunks := []hostReadResponse{
-		{Payload: []byte("event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"conv-stream-1\"}}\n\n")},
+		{Payload: []byte("event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"38453576668627971\"}}\n\n")},
 		{Payload: []byte("event: STREAM_CHUNK\ndata: {\"message_id\":\"m1\",\"patch_op\":[{\"patch_object\":1,\"patch_type\":2,\"patch_value\":{\"content_block\":[{\"block_id\":\"b1\",\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"Hi \"}}}]}}]}\n\n")},
 		{Payload: []byte("event: CHUNK_DELTA\ndata: {\"text\":\"there\"}\n\nevent: SSE_REPLY_END\ndata: {\"end_type\":3}\n\n"), Done: true},
 	}
@@ -215,7 +292,13 @@ func TestExecuteStreamingAndCleanup(t *testing.T) {
 	closeStreamHook = func(id, msg string) { closedDone <- msg }
 	closeStreamErrHook = func(id, msg string, err error) { closedDone <- msg }
 
+	deletes := 0
 	sender := fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		deletes++
+		if !strings.HasPrefix(req.URL, webHost+deleteConvPath+"?") || !strings.Contains(string(req.Body), `"conversation_id_list":["38453576668627971"]`) ||
+			len(emitted) == 0 || emitted[len(emitted)-1] != "data: [DONE]\n\n" || len(closedDone) != 0 {
+			t.Error("cleanup must follow the last successful emit and precede host callback release")
+		}
 		return pluginapi.HTTPResponse{StatusCode: 500}, nil
 	})
 
@@ -250,8 +333,53 @@ func TestExecuteStreamingAndCleanup(t *testing.T) {
 	mu.Lock()
 	joined := strings.Join(emitted, "")
 	mu.Unlock()
+	if deletes != 1 {
+		t.Fatalf("cleanup calls=%d", deletes)
+	}
 	if !strings.Contains(joined, `"content":"Hi "`) || !strings.Contains(joined, `"content":"there"`) || !strings.Contains(joined, "data: [DONE]") {
 		t.Fatalf("unexpected stream output: %s", joined)
+	}
+}
+
+func TestStreamFailureKeepsConversation(t *testing.T) {
+	t.Cleanup(func() {
+		readStreamChunk, emitStreamFrame, closeStreamHook, closeStreamErrHook = readHostStream, emitStreamChunk, closeStream, closeStreamWithError
+	})
+	const sse = "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"12345\"}}\n\nevent: CHUNK_DELTA\ndata: {\"text\":\"ok\"}\n\n"
+	const done = "event: SSE_REPLY_END\ndata: {\"end_type\":3}\n\n"
+	for _, failure := range []string{"truncated", "emit", "read"} {
+		t.Run(failure, func(t *testing.T) {
+			p := &streamPump{
+				plan: requestPlan{Credential: testCredential(), LocalConversationID: "local_test"}, parser: newDoubaoEvents(), writer: newStreamAnswer("model", parsedChatRequest{}),
+				sender: fakeSender(func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+					t.Fatal("attempted deletion")
+					return pluginapi.HTTPResponse{}, nil
+				}),
+			}
+			readStreamChunk = func(string) (hostReadResponse, error) {
+				if failure == "truncated" {
+					return hostReadResponse{Payload: []byte(sse), Done: true}, nil
+				}
+				r := hostReadResponse{Payload: []byte(sse + done), Done: true}
+				if failure == "read" {
+					return r, errors.New("interrupted")
+				}
+				return r, nil
+			}
+			emitStreamFrame = func(_ string, frame []byte) error {
+				if failure == "emit" && strings.Contains(string(frame), "[DONE]") {
+					return errors.New("closed")
+				}
+				return nil
+			}
+			closed := 0
+			closeStreamHook = func(string, string) { closed++ }
+			closeStreamErrHook = func(string, string, error) { closed++ }
+			p.run()
+			if closed != 1 {
+				t.Fatalf("stream closes=%d", closed)
+			}
+		})
 	}
 }
 

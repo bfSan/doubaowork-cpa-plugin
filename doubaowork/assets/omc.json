@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "plugin_id": "doubaowork",
-  "plugin_version": "0.1.0-rc.1",
+  "plugin_version": "0.1.0-rc.2",
   "i18n": {
     "name": {
       "zh": "豆包工作",

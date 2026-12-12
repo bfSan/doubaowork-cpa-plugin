@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -12,6 +13,7 @@ import (
 )
 
 const chatCompletionPath = "/chat/completion"
+const deleteConvPath = "/im/conversation/batch_del_user_conv"
 
 type credentialGate struct {
 	cond   *sync.Cond
@@ -44,12 +46,14 @@ func acquire(id string) func() {
 }
 
 type requestPlan struct {
-	Chat        parsedChatRequest
-	Model       doubaoModel
-	ModelName   string
-	EffortLevel int
-	Credential  credential
-	AuthKey     string
+	Chat                parsedChatRequest
+	Model               doubaoModel
+	ModelName           string
+	EffortLevel         int
+	Credential          credential
+	AuthKey             string
+	LocalConversationID string
+	ReadOnly            bool
 }
 
 func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPlan, error) {
@@ -93,18 +97,20 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 		}
 	}
 	return requestPlan{
-		Chat:        chat,
-		Model:       m,
-		ModelName:   modelName,
-		EffortLevel: level,
-		Credential:  c,
-		AuthKey:     c.UID,
+		Chat:                chat,
+		Model:               m,
+		ModelName:           modelName,
+		EffortLevel:         level,
+		Credential:          c,
+		AuthKey:             c.UID,
+		LocalConversationID: "local_" + strings.ReplaceAll(newUUID(), "-", ""),
+		ReadOnly:            getConfig().ReadOnly,
 	}, nil
 }
 
 func (p requestPlan) httpRequest() (pluginapi.HTTPRequest, error) {
 	now := nowFunc()
-	body, err := buildUpstreamBody(p.Credential, p.Chat, p.Model, p.EffortLevel, now.UnixMilli())
+	body, err := buildUpstreamBody(p.Credential, p.Chat, p.Model, p.EffortLevel, now.UnixMilli(), p.LocalConversationID)
 	if err != nil {
 		return pluginapi.HTTPRequest{}, pluginabi.NewError("invalid_request", err.Error(), http.StatusBadRequest)
 	}
@@ -119,6 +125,23 @@ func (p requestPlan) httpRequest() (pluginapi.HTTPRequest, error) {
 		Headers: headers,
 		Body:    body,
 	}, nil
+}
+
+// The caller has validated the entire reply. Never retry a deletion or turn a
+// failed cleanup into a failed completion (which could replay the generation).
+func (p requestPlan) cleanupConversation(sender httpSender, events *doubaoEvents) {
+	if p.ReadOnly || getConfig().ReadOnly || events.keepConversation || !events.finished || !events.produced ||
+		p.LocalConversationID == "" || (events.ackLocalID != "" && events.ackLocalID != p.LocalConversationID) {
+		return
+	}
+	id := events.conversationID
+	n, err := strconv.ParseUint(id, 10, 64)
+	if err != nil || n == 0 || strconv.FormatUint(n, 10) != id || guardSession(p.Credential) != nil {
+		return
+	}
+	_, _ = postWebJSON(sender, p.Credential, deleteConvPath, map[string]any{
+		"cmd": 4171, "conversation_type": 3, "conversation_id_list": []string{id},
+	}, nowFunc())
 }
 
 // execute serves one non-streaming OpenAI chat completion.
@@ -171,6 +194,7 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 	if failure != nil {
 		return pluginapi.ExecutorResponse{}, decisionError(failure)
 	}
+	plan.cleanupConversation(sender, parser)
 	return pluginapi.ExecutorResponse{
 		Payload: payload,
 		Headers: http.Header{"Content-Type": {"application/json"}},
@@ -309,6 +333,8 @@ func (p *streamPump) finish() {
 			return
 		}
 	}
+	// Closing the host stream also releases its request-scoped HTTP callback.
+	p.plan.cleanupConversation(p.sender, p.parser)
 	closeStreamHook(p.target, "")
 }
 
@@ -316,6 +342,7 @@ func (p *streamPump) run() {
 	for {
 		r, err := readStreamChunk(p.source)
 		if err != nil {
+			p.parser.keepConversation = true
 			if len(r.Payload) > 0 && !p.deliver(p.parser.feed(r.Payload)) {
 				return
 			}
@@ -382,6 +409,7 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 	for attempt := 0; attempt < 16 && !hasContentOrErr; attempt++ {
 		r, readErr := readStreamChunk(response.StreamID)
 		if readErr != nil {
+			parser.keepConversation = true
 			if len(r.Payload) > 0 {
 				pending = append(pending, parser.feed(r.Payload)...)
 			}

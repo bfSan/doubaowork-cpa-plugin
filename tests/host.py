@@ -184,6 +184,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
         elif path.endswith("/landing/checkin"):
             self.server.checkins += 1
             data = {"checked_in": True}
+        elif path == "/im/conversation/batch_del_user_conv":
+            self.server.deletes.append(json.loads(raw))
         elif path == "/chat/completion":
             typ = "text/event-stream"
             request = json.loads(raw)
@@ -192,7 +194,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
             assert (
                 opt["agent_mode"] == 1 and opt["model_config"]["model_item_key"] == "9"
             )
-            assert not meta["conversation_id"] and not opt.get("connector_info_list")
+            assert opt["need_create_conversation"] and not meta["conversation_id"]
+            assert not opt.get("connector_info_list")
             assert meta["local_conversation_id"] not in self.server.histories
             self.server.histories.add(meta["local_conversation_id"])
             text = request["messages"][0]["content_block"][-1]["content"]["text_block"][
@@ -212,7 +215,12 @@ class Stub(http.server.BaseHTTPRequestHandler):
                 parts = [
                     '<doubao_tool_call>{"name":"read_number","arguments":null}</doubao_tool_call>'
                 ]
-            body = "".join(
+            ack = {"ack_client_meta": {
+                "conversation_id": str(38000000000000000 + len(self.server.histories)),
+                "local_conversation_id": meta["local_conversation_id"],
+            }}
+            body = "event: SSE_ACK\r\ndata: " + json.dumps(ack) + "\r\n\r\n"
+            body += "".join(
                 "event: CHUNK_DELTA\r\ndata: " + json.dumps({"text": x}) + "\r\n\r\n"
                 for x in parts
             )
@@ -264,6 +272,7 @@ def fixture(root):
         stub.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         stub.tls.load_cert_chain(cert, key)
         stub.histories = set()
+        stub.deletes = []
         stub.blocked = {}
         stub.unknown = stub.catalogs = stub.checkins = 0
         thread = threading.Thread(target=stub.serve_forever, daemon=True)
@@ -487,6 +496,7 @@ def check_protocols(lab, stub):
                 single_attempt=len(stub.histories) - n,
             )
             assert code == 200 and len(stub.histories) == n + 1
+            assert len(stub.deletes) == n + 1
             if stream:
                 end = {
                     CHAT: b"data: [DONE]",
@@ -534,10 +544,16 @@ def check_protocols(lab, stub):
     assert second["choices"][0]["message"]["content"] == "ROUNDTRIP_OK"
     code, raw = lab.call(CHAT, {**req, "stream": True})
     assert code == 200 and b"read_number" in raw and b"data: [DONE]" in raw
+    assert stub.deletes == [
+        {"cmd": 4171, "conversation_type": 3, "conversation_id_list": [str(38000000000000001 + i)]}
+        for i in range(len(stub.histories))
+    ]
+    cleaned = len(stub.deletes)
     code, raw = lab.call(
         CHAT, {**req, "messages": [{"role": "user", "content": "BAD_ARGS"}]}
     )
     assert code >= 400 and b'"tool_calls":[' not in raw
+    assert len(stub.deletes) == cleaned
     emit("tools", paired=True, stream=True, invalid_rejected=True)
 
 
@@ -652,6 +668,7 @@ def run(exe, library, key_plugin, old):
                 and stub.checkins == 1
             )
             n = len(stub.histories)
+            cleaned = len(stub.deletes)
             code, raw = lab.call(
                 CHAT,
                 {
@@ -668,6 +685,7 @@ def run(exe, library, key_plugin, old):
             )
             assert (
                 len(stub.histories) == n + 1
+                and len(stub.deletes) == cleaned
                 and b"data: [DONE]" not in raw
                 and b'"finish_reason":"stop"' not in raw
             )

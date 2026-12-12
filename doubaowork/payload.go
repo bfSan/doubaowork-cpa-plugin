@@ -298,7 +298,7 @@ func extractMessageText(raw json.RawMessage) (string, bool, error) {
 }
 
 // buildUpstreamBody builds the JSON request payload for POST /chat/completion.
-func buildUpstreamBody(c credential, chat parsedChatRequest, m doubaoModel, effortLevel int, nowMs int64) ([]byte, error) {
+func buildUpstreamBody(c credential, chat parsedChatRequest, m doubaoModel, effortLevel int, nowMs int64, localConv string) ([]byte, error) {
 	extra := map[string]any{}
 	for k, v := range m.ExtraParams {
 		extra[k] = v
@@ -307,7 +307,6 @@ func buildUpstreamBody(c credential, chat parsedChatRequest, m doubaoModel, effo
 	if p, ok := extra["provider_id"].(string); ok {
 		providerID = p
 	}
-	localConv := "local_" + strings.ReplaceAll(newUUID(), "-", "")
 	body := map[string]any{
 		"client_meta": map[string]any{
 			"bot_id":                c.effectiveBotID(),
