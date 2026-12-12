@@ -1,0 +1,399 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+)
+
+const (
+	quotaSummaryPath  = "/alice/commerce/sale/subscription/quota/summary/"
+	quotaOverviewPath = "/alice/commerce/sale/subscription/overview/"
+	quotaCardsPath    = "/alice/commerce/marketing/card/list/"
+)
+
+func quotaDescription() pluginapi.QuotaDescribeResponse {
+	return pluginapi.QuotaDescribeResponse{
+		SupportedProviders: []string{credentialProvider},
+		DisplayName:        "Doubao Work",
+		SupportsReset:      false,
+	}
+}
+
+func quotaReset() pluginapi.QuotaResetResponse {
+	return pluginapi.QuotaResetResponse{
+		Success: false,
+		Message: "Doubao Work credits reset on Doubao's own subscription cycle",
+	}
+}
+
+type doubaoSubscription struct {
+	EndTime json.RawMessage `json:"end_time"`
+	IsGift  bool            `json:"is_gift"`
+	Display *struct {
+		ProductName string `json:"product_name"`
+		ShortName   string `json:"short_name"`
+	} `json:"display"`
+}
+
+type doubaoWindowLimit struct {
+	WindowType         int             `json:"window_type"`
+	UsedAmount         json.RawMessage `json:"used_amount"`
+	TotalAmount        json.RawMessage `json:"total_amount"`
+	UsedPercent        json.RawMessage `json:"used_percent"`
+	LessThanOnePercent bool            `json:"less_than_one_percent"`
+	StartTime          json.RawMessage `json:"start_time"`
+	EndTime            json.RawMessage `json:"end_time"`
+}
+
+type doubaoLimitGroup struct {
+	FeatureGroup     string              `json:"feature_group"`
+	FeatureGroupName string              `json:"feature_group_name"`
+	WindowLimits     []doubaoWindowLimit `json:"window_limits"`
+}
+
+type doubaoLimitSection struct {
+	EntitlementCount  int                `json:"entitlement_count"`
+	UsageExhausted    bool               `json:"usage_exhausted"`
+	WindowLimitGroups []doubaoLimitGroup `json:"window_limit_groups"`
+}
+
+type doubaoQuotaSummaryData struct {
+	CurrentSubscription          *doubaoSubscription `json:"current_subscription"`
+	WindowLimitSection           *doubaoLimitSection `json:"window_limit_section"`
+	IncentiveQuotaSection        *doubaoLimitSection `json:"incentive_quota_section"`
+	EnterpriseWindowLimitSection *doubaoLimitSection `json:"enterprise_window_limit_section"`
+	QuotaRemainingAmount         json.RawMessage     `json:"quota_remaining_amount"`
+	IsMembershipGift             bool                `json:"is_membership_gift"`
+}
+
+type doubaoQuotaOverviewData struct {
+	CurrentSubscription *doubaoSubscription `json:"current_subscription"`
+	IsMembershipGift    bool                `json:"is_membership_gift"`
+}
+
+type doubaoCard struct {
+	CardKey               string `json:"card_key"`
+	SourceDisplayText     string `json:"source_display_text"`
+	ExpireTime            string `json:"expire_time"`
+	UsableOnCurrentDevice *bool  `json:"usable_on_current_device"`
+	TrackParams           struct {
+		CardBalance json.RawMessage `json:"card_balance"`
+	} `json:"track_params"`
+}
+
+// quotaFetch reads Doubao Work subscription, activity bonus, enterprise, and
+// card quotas using strictly read-only endpoints. It never invokes check-in
+// mutation endpoints or mutates credential state.
+func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.QuotaFetchResponse, error) {
+	var out pluginapi.QuotaFetchResponse
+	c, err := readCredential(req.StorageJSON)
+	if err != nil {
+		return out, pluginabiError("invalid_auth", "invalid Doubao Work credential", http.StatusUnauthorized)
+	}
+	now := nowFunc()
+
+	summaryRaw, err := quotaCall(sender, c, quotaSummaryPath, map[string]any{"product_line": "membership"}, now)
+	if err != nil {
+		if statusOf(err) == http.StatusUnauthorized {
+			return out, pluginabiError("invalid_auth", "Doubao Work sign-in has expired; sign in again", http.StatusUnauthorized)
+		}
+		return out, pluginabiError("usage_error", "Doubao Work quota failed: "+err.Error(), http.StatusBadGateway)
+	}
+	var summaryEnv struct {
+		Code int                    `json:"code"`
+		Msg  string                 `json:"msg"`
+		Data doubaoQuotaSummaryData `json:"data"`
+	}
+	if json.Unmarshal(summaryRaw, &summaryEnv) != nil {
+		return out, pluginabiError("usage_error", "Doubao Work returned an invalid quota response", http.StatusBadGateway)
+	}
+	if summaryEnv.Code == 710012000 || summaryEnv.Code == 710012001 {
+		return out, pluginabiError("invalid_auth", "Doubao Work sign-in has expired; sign in again", http.StatusUnauthorized)
+	}
+	if summaryEnv.Code != 0 {
+		return out, pluginabiError("usage_error", firstNonEmpty(summaryEnv.Msg, fmt.Sprintf("Doubao Work quota error %d", summaryEnv.Code)), http.StatusBadGateway)
+	}
+
+	// Best-effort secondary reads for gifted-plan badge and activity cards.
+	var overviewData doubaoQuotaOverviewData
+	if overviewRaw, err := quotaCall(sender, c, quotaOverviewPath, map[string]any{"product_line": "membership"}, now); err == nil {
+		var env struct {
+			Code int                     `json:"code"`
+			Data doubaoQuotaOverviewData `json:"data"`
+		}
+		if json.Unmarshal(overviewRaw, &env) == nil && env.Code == 0 {
+			overviewData = env.Data
+		}
+	}
+
+	var cards []doubaoCard
+	if cardsRaw, err := quotaCall(sender, c, quotaCardsPath, map[string]any{"status_in": []int{1, 2, 3, 4}, "with_limit_status": true}, now); err == nil {
+		var env struct {
+			Code int `json:"code"`
+			Data struct {
+				Cards []doubaoCard `json:"cards"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(cardsRaw, &env) == nil && env.Code == 0 {
+			cards = env.Data.Cards
+		}
+	}
+
+	return normalizeDoubaoQuota(summaryEnv.Data, overviewData, cards), nil
+}
+
+func quotaCall(sender httpSender, c credential, path string, body any, now time.Time) ([]byte, error) {
+	endpoint := webHost + path + "?" + c.webQueryParams().Encode()
+	payload, _ := json.Marshal(body)
+	resp, err := sender.Do(pluginapi.HTTPRequest{
+		Method:  "POST",
+		URL:     endpoint,
+		Headers: c.webHeaders(endpoint, map[string]string{"Content-Type": "application/json"}, now),
+		Body:    payload,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("transport failed")
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, &upstreamFailure{Status: http.StatusUnauthorized, Message: "unauthorized"}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return resp.Body, nil
+}
+
+func normalizeDoubaoQuota(summary doubaoQuotaSummaryData, overview doubaoQuotaOverviewData, cards []doubaoCard) pluginapi.QuotaFetchResponse {
+	sub := overview.CurrentSubscription
+	if sub == nil {
+		sub = summary.CurrentSubscription
+	}
+	gifted := overview.IsMembershipGift || summary.IsMembershipGift || (sub != nil && sub.IsGift)
+
+	out := pluginapi.QuotaFetchResponse{
+		Subscription: &pluginapi.QuotaSubscription{
+			Plan:     quotaPlanName(sub, gifted),
+			TierName: "Doubao Work",
+		},
+	}
+
+	group := pluginapi.QuotaGroup{DisplayName: "Doubao Work"}
+	sections := []struct {
+		key     string
+		label   string
+		section *doubaoLimitSection
+	}{
+		{"subscription", "Subscription credits", summary.WindowLimitSection},
+		{"bonus", "Bonus credits", summary.IncentiveQuotaSection},
+		{"enterprise", "Enterprise credits", summary.EnterpriseWindowLimitSection},
+	}
+
+	for _, sec := range sections {
+		if sec.section == nil || len(sec.section.WindowLimitGroups) == 0 {
+			continue
+		}
+		for gIdx, g := range sec.section.WindowLimitGroups {
+			baseLabel := firstNonEmpty(g.FeatureGroupName, sec.label)
+			for wIdx, w := range g.WindowLimits {
+				windowLabel := baseLabel
+				if len(g.WindowLimits) > 1 {
+					wt := w.WindowType
+					if wt == 0 {
+						wt = wIdx + 1
+					}
+					windowLabel = fmt.Sprintf("%s #%d", baseLabel, wt)
+				}
+				used, hasUsed := parseQuotaNumber(w.UsedAmount)
+				total, hasTotal := parseQuotaNumber(w.TotalAmount)
+				usedPct, hasPct := parseQuotaNumber(w.UsedPercent)
+				reset := parseQuotaTime(w.EndTime)
+
+				var bucket pluginapi.QuotaBucket
+				bucket.Window = windowLabel
+				bucket.ResetTime = reset
+
+				metricKey := fmt.Sprintf("%s_%d_%d", sec.key, gIdx, wIdx)
+				switch {
+				case hasTotal && total > 0 && hasUsed:
+					left := math.Max(0, total-used)
+					bucket.RemainingFraction = clamp01(left / total)
+					bucket.Description = fmt.Sprintf("%s / %s credits left", formatQuotaAmount(left), formatQuotaAmount(total))
+					out.Summary = append(out.Summary, pluginapi.QuotaMetric{
+						Key:    metricKey,
+						Label:  windowLabel,
+						Value:  left,
+						Unit:   "credits",
+						Format: "number",
+					})
+				case hasPct:
+					rem := clamp01((100 - usedPct) / 100)
+					bucket.RemainingFraction = rem
+					if w.LessThanOnePercent {
+						bucket.Description = "<1% used"
+					} else {
+						bucket.Description = fmt.Sprintf("%.0f%% remaining", rem*100)
+					}
+					out.Summary = append(out.Summary, pluginapi.QuotaMetric{
+						Key:    metricKey,
+						Label:  windowLabel,
+						Value:  math.Round(rem * 100),
+						Unit:   "%",
+						Format: "percent",
+					})
+				default:
+					bucket.Description = "0 credits left"
+					out.Summary = append(out.Summary, pluginapi.QuotaMetric{
+						Key:    metricKey,
+						Label:  windowLabel,
+						Value:  0,
+						Unit:   "credits",
+						Format: "number",
+					})
+				}
+				group.Buckets = append(group.Buckets, bucket)
+			}
+		}
+	}
+
+	for idx, card := range cards {
+		if card.UsableOnCurrentDevice != nil && !*card.UsableOnCurrentDevice {
+			continue
+		}
+		remain, ok := parseQuotaNumber(card.TrackParams.CardBalance)
+		name := firstNonEmpty(card.SourceDisplayText, card.CardKey, "Bonus card")
+		bucket := pluginapi.QuotaBucket{
+			Window:            name,
+			RemainingFraction: 1,
+			Description:       "Active card",
+		}
+		if ok {
+			if remain <= 0 {
+				bucket.RemainingFraction = 0
+			}
+			bucket.Description = fmt.Sprintf("%s uses left", formatQuotaAmount(remain))
+			out.Summary = append(out.Summary, pluginapi.QuotaMetric{
+				Key:    fmt.Sprintf("card_%d", idx),
+				Label:  name,
+				Value:  remain,
+				Unit:   "uses",
+				Format: "number",
+			})
+		}
+		if card.ExpireTime != "" {
+			if t, err := time.Parse(time.RFC3339, strings.TrimSpace(card.ExpireTime)); err == nil {
+				bucket.ResetTime = t.UTC().Format(time.RFC3339)
+			}
+		}
+		group.Buckets = append(group.Buckets, bucket)
+	}
+
+	if len(group.Buckets) == 0 {
+		if rem, ok := parseQuotaNumber(summary.QuotaRemainingAmount); ok && rem > 0 {
+			group.Buckets = append(group.Buckets, pluginapi.QuotaBucket{
+				Window:            "Credits",
+				RemainingFraction: 1,
+				Description:       fmt.Sprintf("%s credits left", formatQuotaAmount(rem)),
+			})
+			out.Summary = append(out.Summary, pluginapi.QuotaMetric{
+				Key:    "credits",
+				Label:  "Credits",
+				Value:  rem,
+				Unit:   "credits",
+				Format: "number",
+			})
+		} else {
+			group.Buckets = append(group.Buckets, pluginapi.QuotaBucket{
+				Window:            "Credits",
+				RemainingFraction: 0,
+				Description:       "0 credits left",
+			})
+			out.Summary = append(out.Summary, pluginapi.QuotaMetric{
+				Key:    "credits",
+				Label:  "Credits",
+				Value:  0,
+				Unit:   "credits",
+				Format: "number",
+			})
+		}
+	}
+
+	out.Groups = append(out.Groups, group)
+	return out
+}
+
+func quotaPlanName(sub *doubaoSubscription, gifted bool) string {
+	base := "Doubao Work"
+	if sub != nil && sub.Display != nil {
+		base = firstNonEmpty(sub.Display.ShortName, sub.Display.ProductName, base)
+	}
+	if gifted && !strings.Contains(base, "赠送") && !strings.Contains(strings.ToLower(base), "gift") {
+		return base + " (Gift)"
+	}
+	return base
+}
+
+func parseQuotaNumber(raw json.RawMessage) (float64, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, false
+	}
+	var n float64
+	if json.Unmarshal(raw, &n) == nil && !math.IsNaN(n) && !math.IsInf(n, 0) && n >= 0 {
+		return n, true
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		s = strings.ReplaceAll(strings.TrimSpace(s), ",", "")
+		if s == "" {
+			return 0, false
+		}
+		if parsed, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed >= 0 {
+			return parsed, true
+		}
+	}
+	return 0, false
+}
+
+func parseQuotaTime(raw json.RawMessage) string {
+	n, ok := parseQuotaNumber(raw)
+	if !ok || n <= 0 {
+		return ""
+	}
+	sec := int64(n)
+	if n >= 1e12 {
+		return time.UnixMilli(int64(n)).UTC().Format(time.RFC3339)
+	}
+	return time.Unix(sec, 0).UTC().Format(time.RFC3339)
+}
+
+func formatQuotaAmount(v float64) string {
+	var text string
+	if v == math.Trunc(v) {
+		text = fmt.Sprintf("%.0f", v)
+	} else {
+		text = fmt.Sprintf("%.2f", v)
+	}
+	whole, frac, hasFrac := strings.Cut(text, ".")
+	var b strings.Builder
+	for i := 0; i < len(whole); i++ {
+		if i > 0 && (len(whole)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte(whole[i])
+	}
+	if hasFrac {
+		b.WriteByte('.')
+		b.WriteString(frac)
+	}
+	return b.String()
+}
+
+func clamp01(v float64) float64 {
+	return math.Max(0, math.Min(1, v))
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "plugin_id": "doubaowork",
+  "plugin_version": "0.1.0-dev.1",
+  "i18n": {
+    "name": {
+      "zh": "豆包工作",
+      "en": "Doubao Work"
+    },
+    "description": {
+      "zh": "原生账号、模型、对话及额度管理",
+      "en": "Native accounts, models, completions and quotas",
+      "zh-Hant": "原生帳號、模型、對話及額度管理",
+      "ms": "Akaun, model, sembang dan kuota"
+    }
+  }
+}
