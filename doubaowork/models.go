@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +36,7 @@ var effortByLevel = map[int]string{
 // doubaoModel represents one normalized Doubao Work office model entry.
 type doubaoModel struct {
 	ID            string
+	Vision        bool
 	Name          string
 	Key           string
 	ItemID        int
@@ -169,6 +169,8 @@ func fallbackModels() []doubaoModel {
 }
 
 type briefModelItem struct {
+	SupportImage         bool           `json:"support_image"`
+	InputModalities      []string       `json:"input_modalities"`
 	ModelItemKey         string         `json:"model_item_key"`
 	Name                 string         `json:"name"`
 	ItemID               int            `json:"item_id"`
@@ -247,7 +249,7 @@ func parseMenuConfV2(mc menuConfV2) []doubaoModel {
 	if modeAgent == 0 {
 		modeAgent = defaultAgentMd
 	}
-	seen := map[string]struct{}{}
+	seen := map[string]string{}
 	out := make([]doubaoModel, 0, len(workMode.ModelList.ItemList))
 	for _, item := range workMode.ModelList.ItemList {
 		if item.SubscribeConfig != nil && item.SubscribeConfig.NeedUpgrade {
@@ -262,10 +264,13 @@ func parseMenuConfV2(mc menuConfV2) []doubaoModel {
 		}
 		name := firstNonEmpty(item.Name, key)
 		id := modelIDPrefix + slugifyModel(name, key)
-		if _, dup := seen[id]; dup {
+		if prev, dup := seen[id]; dup {
+			if prev != key {
+				return nil
+			}
 			continue
 		}
-		seen[id] = struct{}{}
+		seen[id] = key
 
 		agentMode := modeAgent
 		if item.AgentMode != nil && *item.AgentMode != 0 {
@@ -317,6 +322,7 @@ func parseMenuConfV2(mc menuConfV2) []doubaoModel {
 
 		out = append(out, doubaoModel{
 			ID:            id,
+			Vision:        item.SupportImage || containsString(item.InputModalities, "image") || extra["support_image"] == true,
 			Name:          name,
 			Key:           key,
 			ItemID:        item.ItemID,
@@ -511,15 +517,20 @@ func clearModelCache() {
 	modelCacheMu.Unlock()
 }
 
-// fetchModels returns the account's live office models, cached per UID for 5
-// minutes, falling back to the shipped baseline if Doubao is unreachable.
+// Never publish unobserved models or borrow another account’s catalog.
 func fetchModels(sender httpSender, c credential) []doubaoModel {
 	if cached, ok := cachedList(c.UID); ok {
 		return filterExcludedModels(cached)
 	}
 	live, err := liveModels(sender, c)
 	if err != nil || len(live) == 0 {
-		return fallbackModels()
+		modelCacheMu.Lock()
+		previous := modelCache[c.UID]
+		modelCacheMu.Unlock()
+		if statusOf(err) == 401 || statusOf(err) == 403 || statusOf(err) == 429 || nowFunc().Sub(previous.at) > 24*time.Hour {
+			return nil
+		}
+		return filterExcludedModels(previous.models)
 	}
 	storeList(c.UID, live)
 	return filterExcludedModels(live)
@@ -544,41 +555,10 @@ func liveModels(sender httpSender, c credential) ([]doubaoModel, error) {
 			return models, nil
 		}
 	}
-	// Secondary fallback: parse SSR modeSelectData from /chat and union with baseline
-	// (Feishu free accounts sometimes receive a shorter SSR menu).
-	chatURL := webHost + chatPagePath
-	resp2, err2 := sender.Do(pluginapi.HTTPRequest{
-		Method:  "GET",
-		URL:     chatURL,
-		Headers: c.webHeaders(chatURL, map[string]string{"Accept": "text/html,application/xhtml+xml"}, now),
-	})
-	if err2 == nil && resp2.StatusCode == http.StatusOK {
-		if ssr := parseSSRModels(string(resp2.Body)); len(ssr) > 0 {
-			return mergeWithBaseline(ssr), nil
-		}
+	if err == nil {
+		return nil, classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
 	}
 	return nil, errors.New("Doubao Work model catalog unavailable")
-}
-
-func mergeWithBaseline(live []doubaoModel) []doubaoModel {
-	out := make([]doubaoModel, 0, len(live)+len(baselineCatalogue))
-	seen := make(map[string]struct{}, len(live)+len(baselineCatalogue))
-	for _, m := range live {
-		if _, dup := seen[m.ID]; dup {
-			continue
-		}
-		seen[m.ID] = struct{}{}
-		out = append(out, m)
-	}
-	for _, seed := range baselineCatalogue {
-		m := seedToModel(seed)
-		if _, dup := seen[m.ID]; dup {
-			continue
-		}
-		seen[m.ID] = struct{}{}
-		out = append(out, m)
-	}
-	return out
 }
 
 func filterExcludedModels(models []doubaoModel) []doubaoModel {
@@ -622,6 +602,9 @@ func modelInfo(m doubaoModel) pluginapi.ModelInfo {
 		SupportedOutputModalities:  []string{"text"},
 		SupportedGenerationMethods: []string{"chat.completions"},
 	}
+	if m.Vision {
+		info.SupportedInputModalities = append(info.SupportedInputModalities, "image")
+	}
 	if len(m.EffortOrder) > 0 {
 		info.Thinking = &pluginapi.ThinkingSupport{
 			Levels: append([]string(nil), m.EffortOrder...),
@@ -645,7 +628,7 @@ func modelResponse(models []doubaoModel) pluginapi.ModelResponse {
 }
 
 func staticModels() pluginapi.ModelResponse {
-	return modelResponse(fallbackModels())
+	return modelResponse(nil)
 }
 
 func modelsForAuth(req pluginapi.AuthModelRequest, sender httpSender) (pluginapi.ModelResponse, error) {
@@ -686,26 +669,7 @@ func findModel(sender httpSender, c credential, model string) (doubaoModel, bool
 			return m, true
 		}
 	}
-	for _, m := range fallbackModels() {
-		if matchesModel(m, want) {
-			return m, true
-		}
-	}
 	return doubaoModel{}, false
-}
-
-func unknownModelMessage(sender httpSender, c credential, model string) string {
-	models := fetchModels(sender, c)
-	ids := make([]string, 0, len(models))
-	for _, m := range models {
-		ids = append(ids, m.ID)
-	}
-	sort.Strings(ids)
-	msg := fmt.Sprintf("model %q is not available from Doubao Work now", model)
-	if len(ids) > 0 {
-		msg += "; models: " + strings.Join(ids, ", ")
-	}
-	return msg
 }
 
 // selectEffort resolves the reasoning effort level for a model, accepting

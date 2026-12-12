@@ -101,6 +101,10 @@ func TestModelLookupExcludeAndEffort(t *testing.T) {
 	if err := configure([]byte("exclude_models:\n  - doubao-auto\n")); err != nil {
 		t.Fatal(err)
 	}
+	if len(fetchModels(failSender, c)) != 0 {
+		t.Fatal("advertised unobserved catalog")
+	}
+	storeList(c.UID, fallbackModels())
 	list := fetchModels(failSender, c)
 	for _, m := range list {
 		if m.ID == "doubao-auto" {

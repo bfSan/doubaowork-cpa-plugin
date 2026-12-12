@@ -53,6 +53,9 @@ func (p *doubaoEvents) feed(chunk []byte) []doubaoEvent {
 	if len(chunk) == 0 {
 		return nil
 	}
+	if len(p.buf)+len(chunk) > 8<<20 {
+		return []doubaoEvent{{Err: &upstreamFailure{Code: "stream_truncated", Status: 502, Message: "oversized upstream event"}}}
+	}
 	p.buf = append(p.buf, chunk...)
 	var out []doubaoEvent
 	for {
@@ -130,6 +133,9 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 			ErrorMessage string `json:"error_message"`
 		} `json:"error_details"`
 		EndType int `json:"end_type"`
+		Finish  struct {
+			Brief string `json:"brief"`
+		} `json:"msg_finish_attr"`
 		AckMeta *struct {
 			ConversationID string `json:"conversation_id"`
 		} `json:"ack_client_meta"`
@@ -151,6 +157,9 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 		Text string `json:"text"`
 	}
 	if err := json.Unmarshal([]byte(dataStr), &envelope); err != nil {
+		if eventName == "CHUNK_DELTA" || eventName == "STREAM_CHUNK" || eventName == "SSE_REPLY_END" {
+			return []doubaoEvent{{Err: &upstreamFailure{Code: "stream_truncated", Status: 502, Message: "invalid upstream event"}}}
+		}
 		if eventName == "STREAM_ERROR" {
 			return []doubaoEvent{{Err: classifyUpstreamBody(http.StatusBadGateway, []byte(dataStr))}}
 		}
@@ -177,6 +186,13 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 
 	switch eventName {
 	case "SSE_REPLY_END":
+		if envelope.EndType == 1 && strings.TrimSpace(envelope.Finish.Brief) != "" {
+			if !p.produced {
+				out = append(out, doubaoEvent{Content: envelope.Finish.Brief})
+				p.produced = true
+			}
+			p.finished = true
+		}
 		if envelope.EndType == 3 {
 			p.finished = true
 			out = append(out, doubaoEvent{Done: true})
@@ -223,6 +239,10 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 			}
 		}
 	case "CHUNK_DELTA":
+		if (p.lastChunk == nil || p.lastChunk.BlockID == "") && envelope.Text != "" {
+			p.produced = true
+			out = append(out, doubaoEvent{Content: envelope.Text})
+		}
 		if p.lastChunk != nil && p.lastChunk.BlockID != "" && envelope.Text != "" {
 			deltaBlock := sseBlock{
 				BlockID:   p.lastChunk.BlockID,
@@ -425,21 +445,8 @@ func classifyUpstreamBody(fallbackStatus int, body []byte) *upstreamFailure {
 	if code == 0 && parsed.Error != nil {
 		code = parsed.Error.Code
 	}
-	msg := firstNonEmpty(parsed.ErrorMsg, parsed.Message, parsed.Msg)
-	if msg == "" && parsed.Error != nil {
-		msg = strings.TrimSpace(parsed.Error.Message)
-	}
-	if msg == "" && parsed.ErrorDetails != nil {
-		msg = strings.TrimSpace(parsed.ErrorDetails.ErrorMessage)
-	}
-	if msg == "" {
-		snippet := strings.TrimSpace(string(body))
-		if len(snippet) > 200 {
-			snippet = snippet[:200]
-		}
-		msg = firstNonEmpty(snippet, fmt.Sprintf("Doubao Work upstream error (HTTP %d)", fallbackStatus))
-	}
-
+	// Never echo raw upstream messages or verification data.
+	msg := fmt.Sprintf("upstream status %d (code %d)", fallbackStatus, code)
 	switch code {
 	case 710012000, 710012001:
 		return &upstreamFailure{
@@ -457,13 +464,9 @@ func classifyUpstreamBody(fallbackStatus int, body []byte) *upstreamFailure {
 			CredentialScoped: true,
 		}
 	case 710022004:
-		rawDecision := parsed.Decision
-		if len(rawDecision) == 0 && parsed.Extra != nil {
-			rawDecision = parsed.Extra.Decision
-		}
 		return &upstreamFailure{
 			Code:             "captcha_required",
-			Message:          captchaHint(msg, rawDecision),
+			Message:          "manual verification required in Doubao Work",
 			Status:           http.StatusForbidden,
 			RetryAfter:       300,
 			CredentialScoped: true,
@@ -515,30 +518,6 @@ func classifyUpstreamBody(fallbackStatus int, body []byte) *upstreamFailure {
 			Status:    fallbackStatus,
 			Retryable: fallbackStatus >= 500,
 		}
-	}
-}
-
-func captchaHint(msg string, rawDecision json.RawMessage) string {
-	subtype := ""
-	if len(rawDecision) > 0 {
-		var str string
-		if json.Unmarshal(rawDecision, &str) == nil {
-			rawDecision = []byte(str)
-		}
-		var d struct {
-			Subtype string `json:"subtype"`
-		}
-		if json.Unmarshal(rawDecision, &d) == nil {
-			subtype = strings.ToLower(strings.TrimSpace(d.Subtype))
-		}
-	}
-	switch {
-	case strings.Contains(subtype, "device") || strings.Contains(subtype, "session") || strings.Contains(subtype, "fingerprint"):
-		return fmt.Sprintf("%s (Doubao flagged the session/device; re-authenticate this credential)", msg)
-	case strings.Contains(subtype, "rate") || strings.Contains(subtype, "frequen") || strings.Contains(subtype, "speed"):
-		return fmt.Sprintf("%s (Doubao request-rate risk control; pausing credential for 5 minutes)", msg)
-	default:
-		return fmt.Sprintf("%s (Doubao requires human verification: send one message on https://www.doubao.com/chat/ to clear the challenge)", msg)
 	}
 }
 

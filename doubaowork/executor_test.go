@@ -12,7 +12,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-func TestPromptFlatteningAndCompaction(t *testing.T) {
+func TestLargeHistoryExplicitFailure(t *testing.T) {
 	bigText := strings.Repeat("豆包工作长上下文测试数据", 8000)
 	reqBody, _ := json.Marshal(map[string]any{
 		"model": "doubao-seed-lite-7b",
@@ -32,22 +32,12 @@ func TestPromptFlatteningAndCompaction(t *testing.T) {
 		}},
 		"tool_choice": "auto",
 	})
-	parsed, err := parseChatRequest(reqBody)
-	if err != nil {
-		t.Fatalf("parseChatRequest error: %v", err)
-	}
-	if !parsed.PromptTruncated {
-		t.Fatal("expected oversized prompt to trigger progressive compaction")
-	}
-	if len(parsed.Prompt) > maxPromptBytes {
-		t.Fatalf("compacted prompt len = %d > %d", len(parsed.Prompt), maxPromptBytes)
-	}
-	if !strings.Contains(parsed.Prompt, "final question") || !strings.Contains(parsed.Prompt, "get_weather") {
-		t.Fatal("compacted prompt dropped latest message or tool name")
+	if _, err := parseChatRequest(reqBody); err == nil || !strings.Contains(err.Error(), "context_length_exceeded") {
+		t.Fatalf("expected explicit error: %v", err)
 	}
 }
 
-func TestDecodeReplyAndSalvage(t *testing.T) {
+func TestDecodeReplyFailsClosed(t *testing.T) {
 	var tool chatToolDef
 	tool.Type = "function"
 	tool.Function.Name = "read_file"
@@ -64,11 +54,10 @@ func TestDecodeReplyAndSalvage(t *testing.T) {
 		t.Fatalf("fenced decode = %#v, err=%v", reply, err)
 	}
 
-	// Truncated tool JSON salvages first complete call
+	// An incomplete batch must not execute.
 	truncated := `{"content":"Reading","tool_calls":[{"name":"read_file","arguments":{"path":"b.go"}},{"name":"read_file","arguments":{"path":"cut`
-	salvaged, err := decodeReply(truncated, chat)
-	if err != nil || len(salvaged.ToolCalls) != 1 || !strings.Contains(salvaged.ToolCalls[0].Function.Arguments, "b.go") {
-		t.Fatalf("salvaged = %#v, err=%v", salvaged, err)
+	if _, err := decodeReply(truncated, chat); err == nil {
+		t.Fatal("accepted truncated call")
 	}
 
 	// Undeclared tool rejected
@@ -112,7 +101,7 @@ func TestDoubaoSSEParser(t *testing.T) {
 	}
 }
 
-func TestExecuteBufferedAndEphemeralCleanup(t *testing.T) {
+func TestExecuteBufferedWithoutDeletingHistory(t *testing.T) {
 	t.Cleanup(func() {
 		clearModelCache()
 		clearCaptchaChallenges()
@@ -122,7 +111,7 @@ func TestExecuteBufferedAndEphemeralCleanup(t *testing.T) {
 
 	c := testCredential()
 	credRaw, _ := json.Marshal(c)
-	deletedConv := ""
+	storeList(c.UID, fallbackModels())
 	sender := fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 		switch {
 		case strings.Contains(req.URL, briefListPath):
@@ -138,17 +127,6 @@ func TestExecuteBufferedAndEphemeralCleanup(t *testing.T) {
 			}, nil
 		case strings.Contains(req.URL, chatPagePath):
 			return pluginapi.HTTPResponse{StatusCode: 500}, nil
-		case strings.Contains(req.URL, deleteConvPath):
-			var body struct {
-				Cmd  int      `json:"cmd"`
-				Type int      `json:"conversation_type"`
-				IDs  []string `json:"conversation_id_list"`
-			}
-			_ = json.Unmarshal(req.Body, &body)
-			if body.Cmd == 4171 && body.Type == 3 && len(body.IDs) == 1 {
-				deletedConv = body.IDs[0]
-			}
-			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"status_code":0}`)}, nil
 		default:
 			t.Fatalf("unexpected request: %s", req.URL)
 			return pluginapi.HTTPResponse{}, nil
@@ -167,9 +145,6 @@ func TestExecuteBufferedAndEphemeralCleanup(t *testing.T) {
 	}, sender)
 	if err != nil {
 		t.Fatalf("execute error: %v", err)
-	}
-	if deletedConv != "conv-del-1" {
-		t.Fatalf("ephemeral conversation not deleted: %q", deletedConv)
 	}
 	var out struct {
 		Choices []struct {
@@ -214,7 +189,8 @@ func TestExecuteStreamingAndCleanup(t *testing.T) {
 	var mu sync.Mutex
 	var emitted []string
 	closedDone := make(chan string, 1)
-	deletedDone := make(chan string, 1)
+	released := make(chan struct{}, 1)
+	storeList(c.UID, fallbackModels())
 
 	openHTTPStream = func(plan requestPlan, callbackID string) (hostStreamResponse, error) {
 		return hostStreamResponse{
@@ -233,7 +209,7 @@ func TestExecuteStreamingAndCleanup(t *testing.T) {
 		idx++
 		return ch, nil
 	}
-	closeHostStreamHook = func(string) {}
+	closeHostStreamHook = func(string) { released <- struct{}{} }
 	emitStreamFrame = func(id string, payload []byte) error {
 		mu.Lock()
 		emitted = append(emitted, string(payload))
@@ -244,10 +220,6 @@ func TestExecuteStreamingAndCleanup(t *testing.T) {
 	closeStreamErrHook = func(id, msg string, err error) { closedDone <- msg }
 
 	sender := fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
-		if strings.Contains(req.URL, deleteConvPath) {
-			deletedDone <- string(req.Body)
-			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"status_code":0}`)}, nil
-		}
 		return pluginapi.HTTPResponse{StatusCode: 500}, nil
 	})
 
@@ -274,12 +246,9 @@ func TestExecuteStreamingAndCleanup(t *testing.T) {
 		t.Fatal("timed out waiting for stream close")
 	}
 	select {
-	case delBody := <-deletedDone:
-		if !strings.Contains(delBody, "conv-stream-1") {
-			t.Fatalf("unexpected delete body: %s", delBody)
-		}
+	case <-released:
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for conversation cleanup")
+		t.Fatal("upstream stream not closed")
 	}
 
 	mu.Lock()

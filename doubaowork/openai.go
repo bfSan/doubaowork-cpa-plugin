@@ -64,7 +64,7 @@ type streamAnswer struct {
 	chat         parsedChatRequest
 	promptTokens int
 
-	mode        string // "" undecided | "text" streaming | "tool" buffered
+	mode        string // regular text streams; structured tool batches are atomic
 	roleSent    bool
 	pendingText strings.Builder
 	totalOut    strings.Builder
@@ -74,7 +74,7 @@ type streamAnswer struct {
 func newStreamAnswer(modelName string, chat parsedChatRequest) *streamAnswer {
 	mode := "text"
 	if chat.ToolsEnabled || chat.Structured {
-		mode = ""
+		mode = "tool"
 	}
 	return &streamAnswer{
 		id:           "chatcmpl-" + strings.ReplaceAll(newUUID(), "-", ""),
@@ -125,28 +125,11 @@ func (w *streamAnswer) frames(e doubaoEvent) [][]byte {
 		return out
 	}
 
-	switch w.mode {
-	case "text":
+	if w.mode == "tool" {
+		w.pendingText.WriteString(e.Content)
+	} else {
 		w.totalOut.WriteString(e.Content)
 		out = append(out, w.emitDelta(map[string]any{"content": e.Content}))
-	case "tool":
-		w.pendingText.WriteString(e.Content)
-	default:
-		w.pendingText.WriteString(e.Content)
-		if !streamContentDecided(w.pendingText.String()) {
-			return out
-		}
-		if w.chat.Structured || looksLikeToolJSON(w.pendingText.String()) {
-			w.mode = "tool"
-			return out
-		}
-		w.mode = "text"
-		flushed := w.pendingText.String()
-		w.pendingText.Reset()
-		if flushed != "" {
-			w.totalOut.WriteString(flushed)
-			out = append(out, w.emitDelta(map[string]any{"content": flushed}))
-		}
 	}
 	return out
 }
@@ -154,7 +137,7 @@ func (w *streamAnswer) frames(e doubaoEvent) [][]byte {
 func (w *streamAnswer) finishFrames() ([][]byte, *upstreamFailure) {
 	var out [][]byte
 	finish := "stop"
-	if w.mode == "tool" || (w.mode == "" && w.pendingText.Len() > 0) {
+	if w.mode == "tool" {
 		text := w.pendingText.String()
 		w.pendingText.Reset()
 		decoded, err := decodeReply(text, w.chat)
@@ -202,26 +185,4 @@ func (w *streamAnswer) finishFrames() ([][]byte, *upstreamFailure) {
 	out = append(out, w.chunkFrame(map[string]any{}, &finish, usage))
 	out = append(out, []byte("data: [DONE]\n\n"))
 	return out, nil
-}
-
-func streamContentDecided(text string) bool {
-	head := strings.TrimLeft(text, " \t\r\n")
-	if head == "" {
-		return false
-	}
-	if strings.HasPrefix(head, "{") {
-		return true
-	}
-	if strings.HasPrefix(head, "`") {
-		return strings.HasPrefix(head, "```")
-	}
-	return true
-}
-
-func looksLikeToolJSON(text string) bool {
-	head := strings.TrimLeft(text, " \t\r\n")
-	if head == "" {
-		return false
-	}
-	return strings.HasPrefix(head, "{") || strings.HasPrefix(head, "```")
 }

@@ -988,6 +988,13 @@ func refreshCredential(req pluginapi.AuthRefreshRequest, sender httpSender) (plu
 
 func buildRefreshResponse(req pluginapi.AuthRefreshRequest, refreshed credential) pluginapi.AuthRefreshResponse {
 	raw, _ := json.Marshal(refreshed)
+	var merged map[string]json.RawMessage
+	_ = json.Unmarshal(req.StorageJSON, &merged)
+	for _, key := range credentialJSONKeys(refreshed) {
+		delete(merged, key)
+	}
+	_ = json.Unmarshal(raw, &merged)
+	raw, _ = json.Marshal(merged)
 	metadata := refreshMetadata(req, refreshed)
 	metadata["email"] = refreshed.label()
 	metadata["type"] = credentialProvider
@@ -1017,7 +1024,9 @@ func renewOnce(sender httpSender, c credential) (credential, error) {
 	}
 	c.Type = credentialProvider
 	c.Cookies = updatedCookies
-	c.UID = firstNonEmpty(acct.UID, c.UID)
+	if acct.UID != "" && acct.UID != c.UID {
+		return credential{}, errors.New("account identity changed during refresh")
+	}
 	c.Name = firstNonEmpty(acct.Name, c.Name)
 	if c.BotID == "" || c.Country == "" {
 		if launch, launchCookies, err := fetchLaunchInfo(sender, c, now); err == nil {

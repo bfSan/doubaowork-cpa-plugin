@@ -464,45 +464,12 @@ const loginPageHTML = `<!doctype html>
         if (qrTimer) { clearTimeout(qrTimer); qrTimer = null; }
       }
 
-      function readStoredManagementKey() {
-        try {
-          var raw = window.localStorage.getItem("cli-proxy-auth");
-          if (!raw) return "";
-          var text = raw;
-          if (raw.indexOf("enc::v2::") === 0) {
-            var bin = atob(raw.slice(9));
-            var keyBytes = new TextEncoder().encode("cli-proxy-api-webui::secure-storage|" + window.location.host);
-            var out = new Uint8Array(bin.length);
-            for (var i = 0; i < bin.length; i++) {
-              out[i] = bin.charCodeAt(i) ^ keyBytes[i % keyBytes.length];
-            }
-            text = new TextDecoder().decode(out);
-          }
-          var parsed = JSON.parse(text);
-          if (parsed && parsed.state && typeof parsed.state.managementKey === "string") {
-            return parsed.state.managementKey.trim();
-          }
-        } catch (e) {}
-        return "";
-      }
-
       function mgmtFetch(relPath, options) {
-        var manualKey = keyInput.value.trim();
-        var storedKey = manualKey ? "" : readStoredManagementKey();
-        var key = manualKey || storedKey;
-        function send(authKey) {
-          var opts = Object.assign({ cache: "no-store", credentials: "same-origin" }, options || {});
-          var headers = Object.assign({ "Accept": "application/json" }, opts.headers || {});
-          if (authKey) headers["Authorization"] = "Bearer " + authKey;
-          opts.headers = headers;
-          return fetch(relPath, opts);
-        }
-        return send(key).then(function (resp) {
-          if (resp.status === 401 && storedKey && !manualKey) {
-            return send("");
-          }
-          return resp;
-        });
+        var opts=Object.assign({cache:"no-store",credentials:"same-origin",redirect:"error"},options||{});
+        opts.headers=Object.assign({"Accept":"application/json"},opts.headers||{});
+        var key=keyInput.value.trim();
+        if(key) opts.headers.Authorization="Bearer "+key;
+        return fetch(relPath,opts);
       }
 
       function cancelSession(state, apiVer) {
