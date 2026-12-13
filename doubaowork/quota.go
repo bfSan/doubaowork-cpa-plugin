@@ -204,6 +204,42 @@ func balanceState(s doubaoQuotaSummaryData, now time.Time) (bool, bool) {
 	return full && !available, full != available
 }
 
+// The SDK buckets carry remaining credits, not the original amounts or period.
+// Keep one unambiguous subscription window for the private panel only.
+type monthlyUsage struct {
+	Used  float64 `json:"used"`
+	Total float64 `json:"total"`
+	Start string  `json:"start,omitempty"`
+	End   string  `json:"end,omitempty"`
+}
+
+func panelMonthlyUsage(section *doubaoLimitSection, now time.Time) *monthlyUsage {
+	if section == nil {
+		return nil
+	}
+	var month *monthlyUsage
+	for _, g := range section.WindowLimitGroups {
+		if g.FeatureGroup != "monthly_quota" {
+			continue
+		}
+		for _, w := range g.WindowLimits {
+			start, end := parseQuotaTime(w.StartTime), parseQuotaTime(w.EndTime)
+			from, _ := time.Parse(time.RFC3339, start)
+			until, _ := time.Parse(time.RFC3339, end)
+			if from.After(now) || !until.IsZero() && !until.After(now) {
+				continue
+			}
+			used, u := parseQuotaNumber(w.UsedAmount)
+			total, t := parseQuotaNumber(w.TotalAmount)
+			if month != nil || !u || !t || total <= 0 || used > total {
+				return nil
+			}
+			month = &monthlyUsage{Used: used, Total: total, Start: start, End: end}
+		}
+	}
+	return month
+}
+
 func normalizeDoubaoQuota(summary doubaoQuotaSummaryData, overview doubaoQuotaOverviewData, cards []doubaoCard) pluginapi.QuotaFetchResponse {
 	sub := overview.CurrentSubscription
 	if sub == nil {

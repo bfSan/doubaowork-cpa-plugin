@@ -177,6 +177,7 @@ func applyModelOrder(models []doubaoModel, hide bool) []doubaoModel {
 
 type accountObservation struct {
 	Balance  *float64                      `json:"balance,omitempty"`
+	Monthly  *monthlyUsage                 `json:"monthly,omitempty"`
 	Quota    *pluginapi.QuotaFetchResponse `json:"quota,omitempty"`
 	At       time.Time                     `json:"quota_at"`
 	Expires  string                        `json:"plan_expires,omitempty"`
@@ -223,6 +224,7 @@ func observeBalance(uid string, q pluginapi.QuotaFetchResponse, summary doubaoQu
 	o.At = nowFunc()
 	o.Stale = false
 	o.Quota = &q
+	o.Monthly = panelMonthlyUsage(summary.WindowLimitSection, o.At)
 	if o.Status == "persistence_error" || o.Status == "cooldown" && !nowFunc().Before(o.Cooldown) {
 		o.Status = ""
 	}

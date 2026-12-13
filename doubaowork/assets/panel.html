@@ -5,38 +5,74 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="referrer" content="no-referrer" />
     <title>Doubao Work 账号面板 · CPA</title>
+    <script>
+      // Read only the theme attribute; a standalone or isolated page follows the OS.
+      (() => {
+        const system = window.matchMedia("(prefers-color-scheme: dark)");
+        let host;
+        try {
+          if (window.parent !== window) host = window.parent.document.documentElement;
+        } catch {
+          // Cross-origin parents are not accessible.
+        }
+        function syncTheme() {
+          const theme = host ? host.getAttribute("data-theme") : system.matches ? "dark" : "light";
+          document.documentElement.setAttribute(
+            "data-theme",
+            theme === "dark" || theme === "white" ? theme : "light",
+          );
+        }
+        syncTheme();
+        if (host)
+          new MutationObserver(syncTheme).observe(host, {
+            attributes: true,
+            attributeFilter: ["data-theme"],
+          });
+        else system.addEventListener("change", syncTheme);
+      })();
+    </script>
     <style>
       :root {
-        color-scheme: light dark;
+        color-scheme: light;
         --bg: #faf9f5;
         --paper: #fff;
         --ink: #2d2a26;
-        --sub: #69645c;
+        --sub: #6d6760;
         --line: #e3e1db;
         --surface: #f0eee8;
         --button: #eef1f6;
         --hover: #e4e8ef;
-        --brand: #3276ed;
+        --brand: #326fd4;
         --accent: #2467c9;
         --green: #10b981;
         --good: #087c59;
-        --bad: #a74c1c;
+        --amber: #98600d;
+        --bad: #b44033;
       }
-      @media (prefers-color-scheme: dark) {
-        :root {
-          --bg: #1e1d1b;
-          --paper: #26241f;
-          --ink: #ede9e3;
-          --sub: #b9b4ab;
-          --line: #423f38;
-          --surface: #302e29;
-          --button: #393731;
-          --hover: #454137;
-          --accent: #8ab7ff;
-          --green: #34d399;
-          --good: #58ddb0;
-          --bad: #ffad76;
-        }
+      :root[data-theme="white"] {
+        --bg: #f5f5f5;
+        --ink: #1f1f1f;
+        --sub: #646464;
+        --line: #e6e6e6;
+        --surface: #fafafa;
+        --button: #f0f0f0;
+        --hover: #e8e8e8;
+      }
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --bg: #1e1d1b;
+        --paper: #26241f;
+        --ink: #ede9e3;
+        --sub: #b1aba1;
+        --line: #403d36;
+        --surface: #2f2d28;
+        --button: #35332e;
+        --hover: #444139;
+        --accent: #8ab7ff;
+        --green: #34d399;
+        --good: #49d7a5;
+        --amber: #f0c050;
+        --bad: #ff9787;
       }
       * {
         box-sizing: border-box;
@@ -49,7 +85,7 @@
         color: var(--ink);
         background: var(--bg);
         font:
-          14px/1.55 -apple-system,
+          14px/1.5 -apple-system,
           BlinkMacSystemFont,
           "Segoe UI",
           "PingFang SC",
@@ -61,6 +97,7 @@
         max-width: 1100px;
         margin: auto;
         padding: 24px 16px 48px;
+        overflow-wrap: anywhere;
       }
       h1,
       h2,
@@ -69,21 +106,21 @@
         margin: 0;
       }
       h1 {
-        font-size: 21px;
-        letter-spacing: -0.4px;
+        font-size: 20px;
+        letter-spacing: -0.25px;
       }
       h2,
       h3 {
         font-size: 15px;
+        font-weight: 650;
       }
-      header img {
-        width: 38px;
-        height: 38px;
-        border-radius: 10px;
+      header.row {
+        gap: 12px;
+        margin-bottom: 20px;
       }
-      header > div:first-of-type {
-        flex: 1;
-        min-width: 0;
+      #version {
+        margin-top: 4px;
+        font-size: 13px;
       }
       small,
       .sub {
@@ -92,6 +129,9 @@
       }
       .ok {
         color: var(--good);
+      }
+      .caution {
+        color: var(--amber);
       }
       .warn {
         color: var(--bad);
@@ -116,13 +156,14 @@
       .stack {
         display: grid;
         grid-template-columns: minmax(0, 1fr);
-        gap: 15px;
+        gap: 14px;
       }
       .box {
         padding: 16px;
+        min-width: 0;
         border: 1px solid var(--line);
         background: var(--paper);
-        border-radius: 13px;
+        border-radius: 12px;
         overflow-wrap: anywhere;
       }
       a,
@@ -137,18 +178,46 @@
         max-width: 100%;
         font: inherit;
         font-size: 13px;
+        line-height: 18px;
         text-decoration: none;
       }
       a,
       button,
       select,
-      summary,
       label {
         cursor: pointer;
       }
       button,
       a {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
         white-space: nowrap;
+        touch-action: manipulation;
+      }
+      svg {
+        width: 15px;
+        height: 15px;
+        flex-shrink: 0;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.75;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .ghost {
+        color: var(--sub);
+        padding: 5px 8px;
+        background: transparent;
+        font-size: 12px;
+      }
+      #manage:not(:empty) {
+        padding-right: 12px;
+        border-right: 1px solid var(--line);
+      }
+      #manage:empty {
+        display: none;
       }
       button:disabled,
       select:disabled {
@@ -177,11 +246,13 @@
       }
       input[type="checkbox"] {
         margin: 0;
+        width: 14px;
+        height: 14px;
         accent-color: var(--brand);
       }
       input[type="search"],
       input[type="password"] {
-        flex: 1 1 200px;
+        flex: 1 1 145px;
       }
       :focus-visible {
         outline: 2px solid var(--accent);
@@ -194,21 +265,45 @@
       #connection p {
         margin: 5px 0 16px;
       }
+      #feedback {
+        position: fixed;
+        z-index: 5;
+        bottom: 22px;
+        left: 50%;
+        transform: translateX(-50%);
+        width: max-content;
+        max-width: min(600px, 94vw);
+        max-height: 35vh;
+        flex-wrap: nowrap;
+        box-shadow: 0 5px 28px #0002;
+        padding: 8px 12px;
+        font-size: 13px;
+      }
       #message {
-        min-height: 20px;
-        margin: 2px 0 12px;
-        font-size: 12px;
+        max-height: 28vh;
+        overflow-y: auto;
         overflow-wrap: anywhere;
       }
-      #message.warn {
-        position: sticky;
-        z-index: 1;
-        top: 0;
-        padding: 6px;
-        background: var(--paper);
+      [aria-busy="true"] {
+        outline: 2px solid var(--accent);
+        cursor: progress;
       }
-      #view[aria-busy="true"] {
-        opacity: 0.65;
+      dialog.box {
+        width: min(460px, 94vw);
+        max-height: 85vh;
+        padding: 20px;
+        color: var(--ink);
+      }
+      dialog::backdrop {
+        background: #13110d60;
+      }
+      #info {
+        margin-top: 12px;
+        color: var(--sub);
+        font-size: 13px;
+      }
+      #info p + p {
+        margin-top: 8px;
       }
       .pill,
       .badge {
@@ -222,7 +317,10 @@
       }
       .badge {
         display: inline-block;
+        font-size: 11px;
+        line-height: 16px;
         padding: 2px 9px;
+        max-width: 100%;
       }
       .badge.ok,
       .badge.warn {
@@ -233,46 +331,111 @@
       .badge.warn {
         color: var(--bad);
       }
-      #schedule {
-        padding: 4px 6px;
+      select {
+        padding: 3px 8px;
+        min-height: 29px;
+        font-size: 12px;
+      }
+      #overview.solo {
+        grid-template-columns: minmax(302px, 1fr) minmax(0, 2.04fr);
+      }
+      .solo #cards {
+        order: -1;
+        grid-template-columns: minmax(0, 1fr);
+      }
+      #summary {
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      #summary h2 {
+        font-size: 14px;
+      }
+      .notice {
+        background: var(--surface);
+        border-radius: 9px;
+        padding: 12px 14px;
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        min-height: 69px;
+        font-size: 13px;
+      }
+      .notice svg {
+        height: 36px;
+        width: 36px;
+        padding: 6px;
+        border-radius: 10px;
+        border: 1px solid var(--line);
+        background: var(--paper);
+        color: var(--accent);
+      }
+      .notice small {
+        display: block;
+        margin-top: 1px;
       }
       .stats {
         display: grid;
         grid-template-columns: repeat(4, minmax(0, 1fr));
         gap: 10px;
-        margin: 11px 0;
       }
       .stat {
         border: 1px solid var(--line);
         background: var(--surface);
         border-radius: 10px;
-        padding: 10px 12px;
+        padding: 9px 12px;
       }
       .stat strong {
         display: block;
-        font-size: 20px;
-        margin-top: 2px;
+        font-size: 18px;
+        margin-top: 3px;
+      }
+      .stat small {
+        font-size: 11px;
       }
       .cards {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
         gap: 14px;
+      }
+      .cards .empty {
+        grid-column: 1/-1;
       }
       .account {
         display: flex;
         flex-direction: column;
-        gap: 9px;
+        gap: 11px;
+      }
+      .identity {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .identity > div {
+        flex: 1;
         min-width: 0;
+      }
+      .identity img {
+        width: 38px;
+        height: 38px;
+      }
+      .solo .account {
+        padding: 18px 17px;
+        gap: 17px;
       }
       .account .actions {
         margin-top: auto;
-        gap: 7px;
+        gap: 5px;
+      }
+      #overview:not(.solo) .actions {
+        justify-content: space-between;
       }
       .account .actions button {
+        font-size: 12.5px;
         padding: 6px 11px;
       }
       .quota {
-        margin: 3px 0;
         font-size: 13px;
       }
       progress {
@@ -285,32 +448,59 @@
         border: 0;
         border-radius: 10px;
         overflow: hidden;
-        accent-color: var(--green);
+        --fill: var(--green);
+        accent-color: var(--fill);
+      }
+      progress.caution {
+        --fill: #e5a833;
+      }
+      progress.warn {
+        --fill: var(--bad);
       }
       progress::-webkit-progress-bar {
         background: var(--line);
       }
       progress::-webkit-progress-value {
-        background: var(--green);
+        background: var(--fill);
         border-radius: 10px;
       }
       progress::-moz-progress-bar {
-        background: var(--green);
+        background: var(--fill);
         border-radius: 10px;
       }
-      summary {
-        font-weight: 600;
+      #activity {
+        padding-block: 11px;
       }
-      summary::marker {
+      .toggle {
+        text-align: left;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        white-space: normal;
+        font-size: 14px;
+        font-weight: 650;
+        line-height: 20px;
+        min-width: 0;
+        justify-content: flex-start;
+      }
+      .toggle:enabled:hover {
+        background: transparent;
+        color: var(--accent);
+      }
+      .toggle small {
+        font-weight: 400;
+      }
+      .toggle svg {
         color: var(--sub);
+        width: 13px;
+        height: 13px;
       }
-      .account summary {
+      .toggle[aria-expanded="true"] svg {
+        transform: rotate(90deg);
+      }
+      #breakdown {
+        flex-basis: 100%;
         font-size: 12px;
-        color: var(--sub);
-        font-weight: 500;
-      }
-      details[open] summary {
-        margin-bottom: 10px;
       }
       .line {
         border-top: 1px solid var(--line);
@@ -328,185 +518,291 @@
         scroll-margin: 12px;
       }
       #models p {
-        margin: 6px 0 10px;
+        margin: 4px 0 9px;
       }
       .model {
         display: grid;
-        grid-template-columns: 86px minmax(180px, 1.6fr) minmax(90px, 0.7fr) minmax(110px, 1fr) minmax(
-            70px,
-            0.55fr
-          ) 90px;
+        grid-template-columns:
+          38px minmax(210px, 2.7fr) minmax(72px, 0.72fr) minmax(84px, 0.98fr) minmax(76px, 0.84fr)
+          74px;
         align-items: center;
-        gap: 10px;
-        padding: 10px;
+        gap: 12px;
+        padding: 8px 11px;
         font-size: 12px;
       }
-      .model:not(.heading) {
+      .entry {
         background: var(--surface);
         border: 1px solid var(--line);
-        border-radius: 9px;
-        margin: 4px 0;
+        border-radius: 8px;
+        margin-top: 3px;
+      }
+      .entry[data-hidden="true"] {
+        background: var(--paper);
+      }
+      .entry[data-hidden="true"] code {
+        color: var(--sub);
+        text-decoration: line-through;
+      }
+      .entry:hover {
+        border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
       }
       .model.heading {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        background: var(--paper);
+        border: 1px solid transparent;
+        border-bottom-color: var(--line);
+        padding-block: 7px;
+        margin-bottom: 4px;
         font-weight: 600;
         color: var(--sub);
+      }
+      .model > * {
+        min-width: 0;
+        scroll-margin-block: 44px;
+      }
+      .model > :first-child {
+        justify-self: center;
       }
       .model > :last-child {
         justify-self: end;
       }
-      .model .row {
-        gap: 3px;
+      #models .pill {
+        padding: 3px 10px;
+        line-height: 16px;
       }
-      .model button {
-        padding: 3px 7px;
-        font-size: 12px;
-      }
-      .model .handle {
+      #models .handle {
+        display: grid;
+        place-items: center;
+        width: 34px;
+        padding-inline: 0;
         cursor: grab;
-        padding: 3px 5px;
-        font-size: 16px;
-        line-height: 1.2;
-        border-radius: 6px;
+        user-select: none;
+      }
+      .handle svg {
+        stroke-width: 3.6;
+        height: 16px;
+        width: 16px;
       }
       .model .handle[aria-disabled="true"] {
         cursor: not-allowed;
         opacity: 0.5;
       }
-      .model .accent {
-        white-space: nowrap;
-      }
-      .model.drop {
+      .entry.drop {
         border-color: var(--brand);
         box-shadow: inset 3px 0 var(--brand);
       }
       .model code {
-        display: block;
+        min-width: 0;
         font:
-          600 13px/1.5 ui-monospace,
+          600 12.5px/1.55 ui-monospace,
           Menlo,
           monospace;
       }
       .model .mobile {
         display: none;
       }
-      .list {
-        max-height: 560px;
-        overflow: auto;
-        padding: 0 3px;
+      .params {
+        padding: 8px 12px 10px 62px;
+        border-top: 1px solid var(--line);
+        gap: 7px 21px;
       }
-      @media (max-width: 850px) {
-        .model.heading {
-          display: none;
+      .params > * {
+        min-width: 0;
+      }
+      .params button {
+        padding: 3px 7px;
+      }
+      .end {
+        font-size: 11.5px;
+        text-align: center;
+        padding-top: 14px;
+        color: var(--sub);
+      }
+      @media (max-width: 950px) {
+        #overview.solo {
+          grid-template-columns: minmax(276px, 0.94fr) minmax(0, 1.66fr);
+        }
+        .stats {
+          gap: 6px;
+        }
+        .stat {
+          padding: 8px;
+        }
+        .identity img {
+          height: 31px;
+          width: 31px;
+        }
+        .account .actions button {
+          padding: 5px 8px;
         }
         .model {
-          grid-template-columns: auto 1fr auto;
-          gap: 8px;
-        }
-        .model > :last-child {
-          grid-area: 1 / 3;
-        }
-        .model > :nth-child(2) {
-          grid-area: 1 / 2;
-        }
-        .model .mobile {
-          display: block;
-          font-size: 11px;
-          font-weight: 400;
-          color: var(--sub);
-        }
-        .schedule {
-          margin-left: 0;
+          grid-template-columns:
+            35px minmax(0, 2.5fr) minmax(55px, 0.65fr) minmax(58px, 0.75fr) minmax(55px, 0.68fr)
+            68px;
+          gap: 7px;
+          padding-inline: 7px;
         }
       }
-      @media (max-width: 580px) {
+      @media (max-width: 760px) {
+        #overview.solo {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .solo .account {
+          flex-flow: row wrap;
+          align-items: center;
+          gap: 12px;
+        }
+        .identity {
+          flex: auto;
+        }
+        .solo .actions {
+          margin-top: 0;
+        }
+        header.row {
+          margin-bottom: 14px;
+        }
+        .stat strong {
+          font-size: 16px;
+        }
+      }
+      @media (max-width: 610px) {
         main {
-          padding: 14px 10px 28px;
+          padding: 16px 11px 28px;
         }
         h1 {
-          font-size: 18px;
+          font-size: 19px;
         }
-        .box {
+        #version {
+          font-size: 12px;
+        }
+        .box,
+        .solo .account {
           padding: 12px;
+        }
+        .stack,
+        .cards,
+        #summary {
+          gap: 10px;
+        }
+        .solo .identity,
+        .solo .quota,
+        .solo .actions {
+          flex-basis: 100%;
         }
         .stats {
           grid-template-columns: repeat(2, minmax(0, 1fr));
-          gap: 7px;
         }
-        .stat {
-          padding: 7px 10px;
-        }
-        header.row {
-          display: grid;
-          grid-template-columns: 30px 1fr auto;
-          gap: 6px;
-        }
-        header img {
-          width: 30px;
-          height: 30px;
-        }
-        header > div:first-of-type {
-          display: contents;
-        }
-        #version {
-          grid-area: 2 / 1 / 3 / -1;
-        }
-        #session {
-          grid-area: 1 / 3;
-          gap: 4px;
-        }
-        #session button {
-          padding: 4px 7px;
-        }
-        #filters {
-          flex-basis: 100%;
+        #session,
+        #manage {
           gap: 5px;
         }
-        #search {
-          flex-basis: 155px;
+        #manage:not(:empty) {
+          padding-right: 0;
+          border: 0;
+          margin-right: auto;
+        }
+        #session {
+          width: 100%;
+          justify-content: flex-end;
+        }
+        #toolbar {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 6px;
+        }
+        #toolbar small,
+        .heading.model {
+          display: none;
+        }
+        #toolbar .row button {
+          width: 100%;
+        }
+        #session :is(a, button),
+        #toolbar :is(a, button) {
+          font-size: 12px;
           padding: 6px 8px;
         }
-        .pill {
-          padding: 4px 9px;
+        #session .ghost {
+          padding: 4px;
         }
-        .model {
-          grid-template-columns: minmax(70px, 1fr) minmax(90px, 1.55fr) minmax(54px, 0.8fr);
+        #refine {
+          display: grid;
+          grid-template-columns: minmax(0, 1fr) auto;
         }
-        .model > :nth-child(2) {
-          grid-area: 1 / 1 / 2 / -1;
+        #filters {
+          grid-column: 1/-1;
+          gap: 4px;
         }
-        .model > :first-child {
-          grid-area: 3 / 1 / 4 / 3;
+        #search {
+          width: 100%;
+          padding: 6px 8px;
+          font-size: 12px;
         }
-        .model > :last-child {
-          grid-area: 3 / 3;
+        #refine .pill {
+          padding: 3px 6px;
+          font-size: 11px;
+          gap: 4px;
         }
-        .model button {
-          padding: 5px 10px;
-        }
-        .model .row {
-          gap: 7px;
-        }
-        .model .pill {
-          padding: 5px 8px;
+        #activity .toggle {
+          flex-wrap: wrap;
+          font-size: 13px;
         }
         #models .push {
           margin-left: 0;
-        }
-      }
-      @media (max-width: 355px) {
-        header.row {
-          grid-template-columns: 30px 1fr;
-        }
-        #session {
-          grid-area: 3 / 1 / 4 / -1;
-          margin-left: 0;
-        }
-        .model {
-          padding: 8px 6px;
           gap: 5px;
         }
-        .model .accent {
-          white-space: normal;
+        .entry {
+          margin-top: 6px;
+        }
+        .model {
+          grid-template-columns: 25px minmax(0, 1fr) minmax(0, 1.28fr) minmax(0, 1fr) auto;
+          padding: 9px 7px;
+          gap: 5px 6px;
+        }
+        .model > :nth-child(2) {
+          grid-area: 1/2/2/5;
+        }
+        .model > :nth-child(3) {
+          grid-column: 2;
+        }
+        .model > :nth-child(5) {
+          grid-column: 4/6;
+        }
+        .model > :last-child {
+          grid-area: 1/5;
+        }
+        #models .handle {
+          width: 25px;
+        }
+        #models .pill {
+          padding-inline: 6px;
+          min-height: 28px;
+        }
+        .model .mobile {
+          display: block;
+          font-size: 10.5px;
+          font-weight: 400;
+          color: var(--sub);
+        }
+        .params {
+          padding: 8px 11px;
+          display: grid;
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .params button {
+          min-height: 32px;
+        }
+      }
+      @media (max-width: 360px) {
+        #session svg,
+        .notice svg {
+          display: none;
+        }
+        #filters .pill {
+          font-size: 10.5px;
+          padding-inline: 4px;
         }
       }
     </style>
@@ -514,17 +810,20 @@
   <body>
     <main>
       <header class="row">
-        <img src="./doubaowork.png" alt="" />
         <div>
           <h1>Doubao Work 账号面板</h1>
           <p class="sub" id="version">豆包工作 · CPA 原生渠道</p>
         </div>
         <div class="row push" id="session" hidden>
-          <button type="button" class="pill" id="sync" title="只读取 CPA 快照，不查询上游">同步面板</button>
-          <button type="button" class="pill" id="logout">断开</button>
+          <div class="row" id="manage"></div>
+          <button type="button" class="ghost" id="sync" title="只读取 CPA 快照，不查询上游">同步面板</button>
+          <button type="button" class="ghost" id="logout">断开</button>
         </div>
       </header>
-      <div id="message" role="status" aria-live="polite"></div>
+      <div id="feedback" class="row box" hidden>
+        <div id="message" role="status" aria-live="polite"></div>
+        <button class="ghost" type="button" id="dismiss" aria-label="关闭提示">✕</button>
+      </div>
       <form id="connection" class="box">
         <h2>连接 CPA 管理接口</h2>
         <p class="sub">密钥只在本页使用，断开或刷新后清除。连接时仅读取账号和用量快照。</p>
@@ -541,16 +840,31 @@
       </form>
       <section id="view" class="stack" aria-label="工作区" hidden>
         <div class="row" id="toolbar"></div>
-        <div class="row">
+        <div class="row" id="refine">
           <div class="row" id="filters" role="group" aria-label="筛选账号"></div>
-          <input type="search" id="search" placeholder="搜索账号短标识或套餐" aria-label="搜索账号短标识或套餐" />
+          <input
+            type="search"
+            id="search"
+            placeholder="搜索账号短标识或套餐"
+            aria-label="搜索账号短标识或套餐"
+          />
           <button type="button" class="pill" id="sort">剩余额度：原始顺序</button>
         </div>
-        <section class="box" id="summary" aria-label="用量汇总" aria-live="polite"></section>
-        <div class="cards" id="cards"></div>
-        <details class="box" id="activity"></details>
+        <div class="stack" id="overview">
+          <section class="box" id="summary" aria-label="用量汇总" aria-live="polite"></section>
+          <div class="cards" id="cards"></div>
+        </div>
+        <section class="row between box" id="activity" aria-label="签到与活动"></section>
         <section class="box" id="models" tabindex="-1" aria-label="模型列表"></section>
+        <footer class="end" id="revision"></footer>
       </section>
+      <dialog id="dialog" class="box" aria-labelledby="caption">
+        <div class="row between">
+          <h2 id="caption"></h2>
+          <button type="button" id="close" class="pill">关闭</button>
+        </div>
+        <div id="info"></div>
+      </dialog>
     </main>
     <script>
       "use strict";
@@ -578,9 +892,30 @@
         selected = "",
         filter = "全部",
         sort = 0,
+        activityOpen = false,
+        messageTimer,
         key = "",
         pending = false,
         epoch = 0;
+      const expanded = new Set();
+      const paths = {
+        sync: "M20 10a8 8 0 1 0-2 8 M20 4v6h-6",
+        qr: "M3 3h6v6H3z M15 3h6v6h-6z M3 15h6v6H3z M15 15h2v2h-2z M21 15v2 M15 21h2 M21 21h.1",
+        upload: "M12 15V3m-5 5 5-5 5 5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5",
+        wallet: "M20 8V6a2 2 0 0 0-2-2H6a3 3 0 0 0 0 6h15v10H6a3 3 0 0 1-3-3V7m18 6h-5a2 2 0 1 0 0 4h5M7 7h9",
+        info: "M12 11v5m0-9v.1 M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0",
+        more: "m9 5 7 7-7 7",
+        grip: "M9 5h.01M9 12h.01M9 19h.01M15 5h.01M15 12h.01M15 19h.01",
+      };
+      function icon(name) {
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"),
+          path = document.createElementNS(svg.namespaceURI, "path");
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("aria-hidden", "true");
+        path.setAttribute("d", paths[name]);
+        svg.append(path);
+        return svg;
+      }
       function node(tag, text, cls) {
         const e = document.createElement(tag);
         if (text !== undefined) e.textContent = text;
@@ -592,13 +927,20 @@
         e.append(...items);
         return e;
       };
-      const btn = (label, fn, disabled = false, cls = "") => {
+      const btn = (label, fn, disabled = false, cls = "", symbol) => {
         const b = node("button", label, cls);
         b.type = "button";
         b.disabled = disabled;
-        b.onclick = fn;
+        b.onclick = () => fn(b);
+        if (symbol) b.prepend(icon(symbol));
         return b;
       };
+      function explain(title, ...items) {
+        get("caption").textContent = title;
+        get("info").replaceChildren(...items);
+        get("dialog").showModal();
+      }
+      get("close").onclick = () => get("dialog").close();
       const value = (t) =>
         !t || t.startsWith("0001-") || !Number.isFinite(Date.parse(t))
           ? "未知"
@@ -606,8 +948,10 @@
       const amount = (n) =>
         Number.isFinite(n) ? n.toLocaleString("zh-CN", { maximumFractionDigits: 4 }) : "未知";
       const plan = (a) => a.usage.quota?.subscription?.plan || "";
-      const balance = (a) => (a.usage.quota_stale || !Number.isFinite(a.usage.balance) ? null : a.usage.balance);
-      const checked = (a) => a.checkin.date === data.today && ["already", "checked"].includes(a.checkin.result);
+      const balance = (a) =>
+        a.usage.quota_stale || !Number.isFinite(a.usage.balance) ? null : a.usage.balance;
+      const checked = (a) =>
+        a.checkin.date === data.today && ["already", "checked"].includes(a.checkin.result);
       const canRefresh = (a) =>
         !a.disabled && !["reauth_required", "verification_required", "cooldown"].includes(a.state);
       const canClaim = (a) =>
@@ -619,17 +963,26 @@
         需处理: (a) => !["ready", "quota_exhausted", "disabled"].includes(a.state),
         已禁用: (a) => a.disabled,
       };
+      const tone = (ratio) => (ratio > 0.85 ? "warn" : ratio > 0.6 ? "caution" : "ok");
+      const percent = (ratio) => {
+        const n = Math.round(ratio * 1000) / 10;
+        return n === 100 && ratio < 1 ? ">99.9%" : !n && ratio > 0 ? "<0.1%" : n + "%";
+      };
       function progress(label, ratio) {
-        const p = node("progress");
+        const p = node("progress", undefined, tone(ratio));
         p.setAttribute("aria-label", label);
         p.max = 1;
         p.value = Math.min(1, Math.max(0, ratio));
         return p;
       }
       function signal(msg, error = false) {
+        clearTimeout(messageTimer);
+        get("feedback").hidden = !msg;
         get("message").textContent = msg;
         get("message").className = error ? "warn" : "sub";
+        if (msg && !error) messageTimer = setTimeout(() => signal(""), 3200);
       }
+      get("dismiss").onclick = () => signal("");
       async function api(action, body) {
         const headers = { Accept: "application/json" };
         if (key) headers.Authorization = "Bearer " + key;
@@ -644,47 +997,69 @@
         });
         if (!r.ok) {
           if (r.status === 401 || r.status === 403) throw Error("管理鉴权失败或实例为只读，请检查管理密钥。");
-          if (r.status === 422) throw Error("导入未全部完成，请同步面板后检查文件格式。");
+          if (r.status === 422 && action === "import")
+            throw Error("导入未全部完成，请同步面板后检查文件格式。");
           throw Error("管理接口错误 " + r.status + "，请检查配置后同步面板。");
         }
         return r.json();
       }
-      async function run(action, body) {
-        if (pending) return;
+      async function run(action, body, source = data ? get("sync") : get("connect")) {
+        if (pending) return signal("上一项操作尚未完成，请稍后再试。");
         if (body?.ids?.length > 40) return signal("每次最多操作 40 个账号，请逐个操作。", true);
         pending = true;
         const stamp = epoch,
           view = get("view");
-        view.inert = true;
-        view.setAttribute("aria-busy", "true");
+        source.setAttribute("aria-busy", "true");
         get("connect").disabled = get("sync").disabled = true;
-        signal(action ? "正在处理…" : "正在读取…");
+        const busy = {
+          usage: "正在查询额度…",
+          catalog: "正在刷新目录…",
+          settings: "正在保存设置…",
+          checkin: "正在签到…",
+          status: "正在更新状态…",
+          import: "正在导入…",
+        };
+        signal(busy[action] || "正在读取快照…");
+        let message = "",
+          failed = false;
         try {
-          let message = "";
           if (action) {
             const r = await api(action, body);
             if (stamp !== epoch) return;
             if (action === "settings") message = "设置已保存";
             else if (action === "import") message = `已新增 ${r.added} 个账号，跳过 ${r.skipped} 个`;
-            else
-              message = Object.entries(r)
+            else {
+              const results = Object.entries(r);
+              const problems = results.filter(
+                ([, s]) => !["ok", "checked", "already", "no_campaign"].includes(s),
+              );
+              failed = problems.length > 0;
+              message = (failed ? problems : results)
                 .map(([id, s]) => id.slice(0, 6).toUpperCase() + " · " + (labels[s] || "未确认"))
                 .join("　");
+            }
           }
           const next = await api("snapshot");
           if (stamp !== epoch) return;
+          const y = window.scrollY,
+            focus = document.activeElement?.id;
           data = next;
           get("connection").hidden = true;
           get("session").hidden = view.hidden = false;
-          signal(message || "快照已同步 · 上海时间 " + value(new Date().toISOString()));
           render();
+          if (focus) get(focus)?.focus({ preventScroll: true });
+          window.scrollTo(0, y);
+          signal(message || "已同步 CPA 快照，未查询上游", failed);
           return true;
         } catch (e) {
-          if (stamp === epoch) signal(e.message || "连接失败", true);
+          if (stamp === epoch)
+            signal(
+              message ? `${message}。面板未更新，请先同步面板核对结果。` : e.message || "连接失败",
+              true,
+            );
         } finally {
           pending = false;
-          view.inert = false;
-          view.setAttribute("aria-busy", "false");
+          source.removeAttribute("aria-busy");
           get("connect").disabled = get("sync").disabled = false;
         }
       }
@@ -694,6 +1069,7 @@
         get("secret").value = "";
         run();
       };
+      get("sync").prepend(icon("sync"));
       get("sync").onclick = () => run();
       get("logout").onclick = () => {
         epoch++;
@@ -702,12 +1078,12 @@
         get("view").hidden = true;
         location.reload();
       };
-      function save(patch) {
-        return run("settings", { settings: { ...data.settings, ...patch } });
+      function save(patch, source) {
+        return run("settings", { settings: { ...data.settings, ...patch } }, source);
       }
-      function claim(ids) {
-        if (ids.length && confirm(`将对 ${ids.length} 个账号发起真实签到，确认继续？`))
-          run("checkin", { ids, confirm: true });
+      function claim(ids, source) {
+        if (!pending && ids.length && confirm(`将对 ${ids.length} 个账号发起真实签到，确认继续？`))
+          run("checkin", { ids, confirm: true }, source);
       }
       function importControl() {
         const file = node("input");
@@ -715,6 +1091,7 @@
         file.multiple = true;
         file.hidden = true;
         file.accept = ".json";
+        const pick = btn("导入凭证", () => file.click(), false, "", "upload");
         file.onchange = async () => {
           try {
             const records = [];
@@ -727,41 +1104,83 @@
             }
             if (!records.length || records.length > 40) throw Error();
             if (confirm(`向当前 CPA 导入 ${records.length} 条凭证？同账号将跳过。`))
-              await run("import", { records });
+              await run("import", { records }, pick);
           } catch {
             signal("仅支持合计 2 MiB 以内的 1–40 条 Doubao Work JSON 凭证。", true);
           } finally {
             file.value = "";
           }
         };
-        return box(
-          "row",
-          file,
-          btn("导入凭证", () => file.click()),
-        );
+        return box("row", file, pick);
       }
       function render() {
         const bar = get("toolbar"),
-          ro = data.read_only,
-          p = data.settings;
-        get("version").textContent =
-          `v${data.version} · ${ro ? "只读模式 · 不执行签到和会话清理" : `每账号并发 ${data.concurrency} · 额度耗尽自动暂停 · 回复完成后尝试清理本次会话`}`;
+          manage = get("manage"),
+          multi = data.accounts.length > 1,
+          ro = data.read_only;
+        get("version").textContent = ro
+          ? "只读模式 · 不执行签到和会话清理"
+          : `每账号并发 ${data.concurrency} · 额度耗尽自动暂停 · 回复完成后尝试清理本次会话`;
+        get("revision").textContent = `Doubao Work · v${data.version} · 上海时间`;
+        bar.hidden = get("refine").hidden = !multi;
+        get("overview").className = data.accounts.length === 1 ? "stack solo" : "stack";
         bar.replaceChildren();
+        manage.replaceChildren();
         if (!ro) {
           const login = node("a", "扫码登录");
+          login.prepend(icon("qr"));
           login.href = "./login";
           login.target = "_blank";
           login.rel = "noopener noreferrer";
-          bar.append(login, importControl());
+          (multi ? bar : manage).append(login, importControl());
         }
-        const refresh = data.accounts.filter(canRefresh).map((a) => a.id);
-        const ids = data.accounts.filter(canClaim).map((a) => a.id);
-        const update = btn("刷新额度", () => run("usage", { ids: refresh }), !refresh.length, "primary");
-        update.title = "查询全部可刷新账号的上游额度，不受筛选影响";
-        bar.append(
-          update,
-          btn("全部签到", () => claim(ids), ro || !ids.length),
+        if (multi) {
+          const ids = data.accounts.filter(canClaim).map((a) => a.id);
+          const sign = btn("全部签到", (b) => claim(ids, b), ro || !ids.length);
+          sign.title = "对所有符合条件的账号签到，不受筛选影响";
+          bar.append(refreshButton(), sign, node("small", `上海时间 · ${data.today}`, "push"));
+        } else {
+          filter = "全部";
+          sort = 0;
+          get("sort").textContent = "剩余额度：原始顺序";
+          get("search").value = "";
+        }
+        const chips = get("filters");
+        chips.replaceChildren();
+        if (multi)
+          for (const [name, test] of Object.entries(groups)) {
+            const chip = btn(
+              name,
+              () => {
+                filter = name;
+                for (const b of chips.children) b.setAttribute("aria-pressed", String(b === chip));
+                renderAccounts();
+              },
+              false,
+              "pill",
+            );
+            chip.append(node("span", data.accounts.filter(test).length));
+            chip.setAttribute("aria-pressed", String(filter === name));
+            chips.append(chip);
+          }
+        renderAccounts();
+      }
+      function refreshButton() {
+        const ids = data.accounts.filter(canRefresh).map((a) => a.id);
+        const retry = data.accounts.length === 1 && data.accounts[0].usage.quota_stale;
+        const update = btn(
+          retry ? "重新查询" : "刷新额度",
+          (b) => run("usage", { ids }, b),
+          !ids.length,
+          "primary",
+          "sync",
         );
+        update.title = "查询全部可刷新账号的上游额度，不受筛选影响";
+        return update;
+      }
+      function schedule() {
+        const p = data.settings,
+          ro = data.read_only;
         const auto = node("input"),
           lab = node("label"),
           hour = node("select");
@@ -785,26 +1204,9 @@
             !patch.auto ||
             confirm(`每天上海时间 ${String(patch.hour).padStart(2, "0")}:00 自动为符合条件的账号签到，确认？`)
           )
-            await save(patch);
+            await save(patch, lab);
         };
-        bar.append(box("row schedule sub push", lab, hour, node("span", `上海时间 · ${data.today}`)));
-        const chips = get("filters");
-        chips.replaceChildren();
-        for (const [name, test] of Object.entries(groups)) {
-          const chip = btn(
-            `${name}  ${data.accounts.filter(test).length}`,
-            () => {
-              filter = name;
-              for (const b of chips.children) b.setAttribute("aria-pressed", String(b === chip));
-              renderAccounts();
-            },
-            false,
-            "pill",
-          );
-          chip.setAttribute("aria-pressed", String(filter === name));
-          chips.append(chip);
-        }
-        renderAccounts();
+        return box("row sub", lab, hour, node("span", "上海时间"));
       }
       get("search").oninput = renderAccounts;
       get("sort").onclick = () => {
@@ -824,87 +1226,233 @@
             if (x === null || y === null) return Number(x === null) - Number(y === null);
             return sort === 1 ? y - x : x - y;
           });
-        const enabled = rows.filter((a) => !a.disabled);
+        const solo = data.accounts.length === 1;
+        const cards = get("cards");
+        get("summary").hidden = get("models").hidden = !rows.length;
+        get("activity").hidden = !rows.length && !data.settings.auto;
+        if (!rows.length) {
+          const empty = box(
+            "box empty",
+            node("p", data.accounts.length ? "没有匹配的账号。" : "尚未接入账号。"),
+          );
+          if (data.accounts.length)
+            empty.append(
+              btn(
+                "清空筛选",
+                () => {
+                  filter = "全部";
+                  get("search").value = "";
+                  render();
+                  get("search").focus();
+                },
+                false,
+                "ghost",
+              ),
+            );
+          cards.replaceChildren(empty);
+          get("summary").replaceChildren();
+          get("models").replaceChildren();
+          get("activity").replaceChildren(node("strong", "签到计划"), schedule());
+          return;
+        }
+        renderSummary(rows, solo, q);
+        cards.replaceChildren(...rows.map((a) => accountCard(a, solo)));
+        renderActivity(rows, solo);
+        renderModels(rows);
+      }
+      function monthly(a) {
+        const u = a.usage,
+          m = u.monthly;
+        if (
+          a.disabled ||
+          u.quota_stale ||
+          !m ||
+          !Number.isFinite(m.used) ||
+          !Number.isFinite(m.total) ||
+          m.total <= 0 ||
+          m.used < 0 ||
+          m.used > m.total ||
+          (m.start && !(Date.parse(m.start) <= Date.now())) ||
+          (m.end && !(Date.parse(m.end) > Date.now()))
+        )
+          return null;
+        return m;
+      }
+      function renderSummary(rows, solo, query) {
+        const enabled = rows.filter((a) => !a.disabled),
+          a = rows[0];
         const known = enabled.map(balance).filter(Number.isFinite);
-        const total = known.length ? known.reduce((a, b) => a + b, 0) : null;
-        const signed = enabled.filter(checked).length;
-        const loaded = rows.filter(groups.已加载);
-        const models = new Set(
-          loaded.flatMap((a) => a.models.filter((m) => !m.hidden && !m.excluded).map((m) => m.id)),
+        const remaining = known.length ? known.reduce((x, y) => x + y, 0) : null;
+        const scope = solo ? "" : " · " + (query ? "搜索结果" : filter + "账号");
+        const rule = btn(
+          "",
+          () =>
+            explain(
+              "额度统计说明",
+              node("p", "总余额只加总当前筛选中已启用、查询成功的账号。未知或上次刷新失败的余额不计入。"),
+              node(
+                "p",
+                "月度用量只统计同一订阅周期的已用和总额。活动、企业窗口和次数卡单独展示，不累加到余额。",
+              ),
+              node("p", "同步面板仅读取已有快照。刷新额度会查询全部可刷新账号，不受筛选影响。"),
+            ),
+          false,
+          "ghost",
+          "info",
         );
-        const stat = (label, count, cls) => box("stat", node("small", label), node("strong", count, cls));
+        rule.setAttribute("aria-label", "额度统计说明");
         const summary = get("summary");
+        const counts = `${rows.length} 个账号 · 有余额数据 ${known.length} / ${enabled.length} 个启用账号 · 禁用 ${rows.length - enabled.length} · 耗尽 ${rows.filter(groups.耗尽).length}`;
         summary.replaceChildren(
           box(
             "row between",
-            node("h2", "用量汇总 · " + (q ? "搜索结果" : filter + "账号")),
-            node(
-              "small",
-              `${rows.length} 个账号 · 已禁用 ${rows.length - enabled.length} · 耗尽 ${rows.filter(groups.耗尽).length}`,
-            ),
-          ),
-          box(
-            "stats",
-            stat("剩余额度（已知）", amount(total), "ok"),
-            stat("已加载账号", loaded.length),
-            stat("展示模型（去重）", models.size),
-            stat("今日已签到", signed),
-          ),
-          box(
-            "row between sub",
-            node("span", "余额数据覆盖"),
-            node("span", `${known.length} / ${enabled.length} 个启用账号`),
+            box("row", node("h2", "用量汇总" + scope), rule),
+            solo ? refreshButton() : node("small", counts),
           ),
         );
-        if (enabled.length) summary.append(progress("余额数据覆盖", known.length / enabled.length));
-        summary.append(
-          node("small", "仅汇总启用账号的总余额快照，不累加各额度窗口。未返回或刷新失败的余额不计入。"),
-        );
-        get("cards").replaceChildren(
-          ...(rows.length
-            ? rows.map(accountCard)
-            : [
-                box(
-                  "box empty",
-                  node("p", data.accounts.length ? "没有匹配的账号，请调整筛选或搜索条件。" : "尚未接入账号。"),
-                ),
-              ]),
-        );
-        const activity = get("activity");
-        activity.replaceChildren(node("summary", `签到与活动 · 今日已签到 ${signed} / ${enabled.length}`));
-        for (const a of rows) {
-          const rewards = (a.usage.quota?.summary || []).filter((m) => /^(bonus|card)_/.test(m.key));
-          const result = a.checkin.date
-            ? `${a.checkin.date} · ${labels[a.checkin.result] || "未验证"}`
-            : "暂无签到记录";
-          activity.append(
+        function notice(title, detail, warning = false) {
+          summary.append(
             box(
-              "line row between",
-              node("strong", a.label),
-              node("span", result, "sub"),
-              node(
-                "span",
-                rewards
-                  .map(
-                    (m) =>
-                      `${m.label} 剩余 ${amount(m.value)}${m.unit === "uses" ? " 次" : m.unit === "%" ? "%" : ""}`,
-                  )
-                  .join(" · ") || "无活动额度数据",
-                "sub",
-              ),
+              "notice",
+              icon(warning ? "info" : "wallet"),
+              box("", node("b", title, warning ? "warn" : ""), node("small", detail)),
             ),
           );
         }
-        activity.append(
-          node("small", "仅将上游确认的签到计入汇总。当天结果不明确时，不重复领取。活动额度来自最近一次查询。"),
+        if (!enabled.length) return notice("暂无启用账号", "禁用期间不刷新额度，也不计入余额。");
+        const months = enabled.map(monthly).filter(Boolean);
+        const first = months[0];
+        const comparable =
+          months.length === enabled.length &&
+          (months.length === 1 ||
+            (first.start &&
+              first.end &&
+              months.every((m) => m.start === first.start && m.end === first.end)));
+        const separate = "订阅周期不同或不完整，月度用量分账号展示。";
+        if (remaining === null && !comparable) {
+          if (enabled.every((x) => x.usage.quota_stale)) {
+            const last =
+              solo && Number.isFinite(a.usage.balance)
+                ? `上次余额 ${amount(a.usage.balance)} · ${value(a.usage.quota_at)}，未计入汇总。`
+                : "没有可计入汇总的余额。";
+            return notice("额度刷新失败", last, true);
+          }
+          if (months.length) return notice("未返回总余额", separate);
+          if (enabled.some((x) => !x.usage.quota_stale && x.usage.quota))
+            return notice("未返回总余额", "额度窗口单独展示，不能据此推算总余额。请查看账号详情。");
+          if (solo && !canRefresh(a))
+            return notice("暂无额度快照", `当前状态：${labels[a.state] || "待确认"}，暂时无法查询。`);
+          return notice("暂无额度快照", "“同步面板”只读取已有数据。点“刷新额度”可查询余额和用量。");
+        }
+        const stat = (label, count, cls) => box("stat", node("small", label), node("strong", count, cls));
+        const total = stat(
+          solo ? "总余额" : "总余额（已知）",
+          remaining === null ? "未返回" : amount(remaining),
+          remaining === null ? "sub" : remaining === 0 ? "warn" : "ok",
         );
-        renderModels(rows);
+        const stamp = solo ? `快照 ${value(a.usage.quota_at)}` : "";
+        if (!comparable) {
+          const note = months.length ? separate : "无可汇总的月度窗口，其他额度见账号详情。";
+          summary.append(box("row between", total, box("", node("p", note, "sub"), node("small", stamp))));
+          return;
+        }
+        const used = months.reduce((sum, m) => sum + m.used, 0),
+          limit = months.reduce((sum, m) => sum + m.total, 0),
+          ratio = used / limit;
+        const note = solo
+          ? remaining === null
+            ? "仅返回月度窗口，无法推算总余额。"
+            : "月度窗口与活动奖励分开统计。"
+          : `同一月度窗口 · ${months.length} 个启用账号`;
+        summary.append(
+          box(
+            "stats",
+            total,
+            stat("本月已用", amount(used)),
+            stat("月度额度", amount(limit)),
+            stat("月度消耗", percent(ratio), tone(ratio)),
+          ),
+          box(
+            "sub",
+            box(
+              "row between",
+              node("span", `月度用量 · ${amount(used)} / ${amount(limit)}`),
+              node("span", percent(ratio)),
+            ),
+            progress("月度消耗", ratio),
+            box("row between", node("span", note), node("span", stamp)),
+          ),
+        );
       }
-      function accountCard(a) {
+      function checkinText(a) {
+        if (a.disabled) return "账号已禁用";
+        if (checked(a)) return "今日已签到";
+        if (a.checkin.date === data.today)
+          return a.checkin.result === "no_campaign"
+            ? "今日无可用签到活动"
+            : labels[a.checkin.result] || "签到未确认";
+        return canClaim(a) ? "今日未签到" : "暂不可签到";
+      }
+      const quantity = (m) => amount(m.value) + (m.unit === "uses" ? " 次" : m.unit === "%" ? "%" : "");
+      function renderActivity(rows, solo) {
+        const enabled = rows.filter((a) => !a.disabled),
+          a = rows[0];
+        const desc = solo
+          ? checkinText(a)
+          : `今日已签到 ${enabled.filter(checked).length} · 待签到 ${enabled.filter(canClaim).length}`;
+        const detail = box(
+          "",
+          ...rows.map((x) => {
+            const rewards = (x.usage.quota?.summary || [])
+              .filter((m) => /^(bonus|card)_/.test(m.key))
+              .map((m) => `${m.label} 剩余 ${quantity(m)}`);
+            const result = x.checkin.date
+              ? `${x.checkin.date} · ${labels[x.checkin.result] || "未验证"}`
+              : "暂无签到记录";
+            const item = box(
+              "line row between",
+              node("strong", x.label),
+              node(
+                "span",
+                solo && !x.disabled && x.checkin.date === data.today
+                  ? `${data.today} · 今日不再重复签到`
+                  : result,
+                "sub",
+              ),
+            );
+            if (rewards.length)
+              item.append(
+                node("span", (x.usage.quota_stale ? "上次快照 · " : "") + rewards.join(" · "), "sub"),
+              );
+            return item;
+          }),
+        );
+        detail.id = "breakdown";
+        detail.hidden = !activityOpen;
+        const toggle = btn(
+          "签到与活动",
+          (b) => {
+            activityOpen = !activityOpen;
+            detail.hidden = !activityOpen;
+            b.setAttribute("aria-expanded", String(activityOpen));
+          },
+          false,
+          "toggle",
+          "more",
+        );
+        toggle.setAttribute("aria-controls", detail.id);
+        toggle.setAttribute("aria-expanded", String(activityOpen));
+        toggle.append(node("small", desc));
+        const controls = box("row");
+        if (solo && !data.read_only && canClaim(a))
+          controls.append(btn("签到", (b) => claim([a.id], b), false, "pill"));
+        controls.append(schedule());
+        get("activity").replaceChildren(toggle, controls, detail);
+      }
+      function accountCard(a, solo) {
         const u = a.usage,
           ro = data.read_only,
-          buckets = (u.quota?.groups || []).flatMap((g) => g.buckets || []);
-        const metrics = u.quota?.summary || [];
+          m = monthly(a);
         const card = box("box account");
         const badges = box("row");
         if (plan(a)) badges.append(node("span", plan(a), "badge"));
@@ -915,29 +1463,119 @@
             "badge " + (a.disabled ? "" : a.state === "ready" ? "ok" : "warn"),
           ),
         );
-        card.append(
-          box("row between", node("h3", a.label), badges),
-          node(
-            "small",
-            `${a.models.length} 个目录模型 · ${a.checkin.date === data.today ? labels[a.checkin.result] || "签到未确认" : "今日未签到"}`,
+        const identity = box("identity");
+        if (solo) {
+          const mark = node("img");
+          mark.alt = "";
+          mark.src = "./doubaowork.png";
+          identity.append(mark);
+        }
+        const title = `${a.models.length} 个目录模型`;
+        const subtitle = a.disabled
+          ? "已停止调度"
+          : solo
+            ? "工作模式 · " + title
+            : title + " · " + checkinText(a);
+        identity.append(box("", box("row between", node("h3", a.label), badges), node("small", subtitle)));
+        card.append(identity);
+        if (a.state === "cooldown") card.append(node("small", `冷却至 ${value(u.cooldown)}`, "warn"));
+        if (a.state === "quota_exhausted")
+          card.append(node("small", "已暂停调度，刷新额度确认恢复后可用。", "warn"));
+        if (solo && m) {
+          card.append(
+            box(
+              "quota",
+              box(
+                "row between",
+                node("span", "月度剩余"),
+                node("strong", amount(m.total - m.used), tone(m.used / m.total)),
+              ),
+              node("small", `窗口重置 · ${value(m.end)}`),
+            ),
+          );
+        } else if (!solo) {
+          const quota = box("quota");
+          if (a.disabled) quota.append(node("small", "已保留凭证，启用后可重新查询。"));
+          else if (u.quota_stale)
+            quota.append(
+              node(
+                "small",
+                Number.isFinite(u.balance) ? "刷新失败 · 上次余额 " + amount(u.balance) : "额度刷新失败",
+                "warn",
+              ),
+            );
+          else if (balance(a) !== null || u.quota || m) {
+            const line = box(
+              "row between",
+              box(
+                "row",
+                node("span", "余额"),
+                node(
+                  "strong",
+                  balance(a) === null ? "未返回" : amount(u.balance),
+                  balance(a) === null ? "sub" : u.balance === 0 ? "warn" : "ok",
+                ),
+              ),
+            );
+            quota.append(line);
+            if (m) {
+              line.append(node("small", `本月已用 ${amount(m.used)} · ${percent(m.used / m.total)}`));
+              quota.append(progress("月度消耗", m.used / m.total));
+            }
+          } else quota.append(node("small", "暂无额度快照"));
+          if (!a.disabled && value(u.quota_at) !== "未知")
+            quota.append(
+              node("small", `${m ? "月度额度 " + amount(m.total) + " · " : ""}快照 ${value(u.quota_at)}`),
+            );
+          card.append(quota);
+        }
+        const actions = box("row actions");
+        if (!solo && !a.disabled) {
+          actions.append(
+            btn("刷新", (b) => run("usage", { ids: [a.id] }, b), !canRefresh(a)),
+            btn(checked(a) ? "已签到" : "签到", (b) => claim([a.id], b), ro || !canClaim(a)),
+          );
+        }
+        const detail = btn(solo ? "账号详情" : "详情", () => accountDetails(a));
+        detail.setAttribute("aria-haspopup", "dialog");
+        const status = a.disabled ? "启用" : "禁用";
+        actions.append(
+          detail,
+          btn(solo ? "查看模型" : "模型", () => {
+            selected = a.id;
+            renderAccounts();
+            get("models").focus();
+            get("models").scrollIntoView({ block: "start" });
+          }),
+          btn(
+            status,
+            (b) => {
+              if (confirm(`确认${status} ${a.label}？`))
+                run("status", { ids: [a.id], disabled: !a.disabled }, b);
+            },
+            ro,
+            solo ? "ghost push" : "",
           ),
         );
-        const quota = box(
-          "quota",
-          box(
-            "row between",
-            node("span", u.quota_stale ? "上次总余额" : "总剩余额度"),
-            node("strong", amount(u.balance)),
-          ),
-        );
-        const detail = node("details");
-        detail.append(node("summary", `额度窗口 ${buckets.length} · 到期信息`));
+        card.append(actions);
+        return card;
+      }
+      function accountDetails(a) {
+        const u = a.usage,
+          buckets = (u.quota?.groups || []).flatMap((g) => g.buckets || []);
+        const metrics = u.quota?.summary || [];
         const windows = box(
           "",
-          node("small", `登录到期：${value(a.expires)} · 套餐到期：${value(u.plan_expires)}`),
+          node("p", `登录到期：${value(a.expires)} · 套餐到期：${value(u.plan_expires)}`),
+          node("p", `模型来源：${a.source || "工作目录"} · ${value(a.catalog_at)}`),
+          node(
+            "p",
+            `${u.quota_stale ? "刷新失败 · 上次余额" : "总余额"} ${amount(u.balance)} · 快照 ${value(u.quota_at)}`,
+            u.quota_stale ? "warn" : "",
+          ),
+          node("p", `额度窗口 ${buckets.length} · 上海时间`),
         );
         if (a.state === "cooldown") windows.append(node("p", `冷却至 ${value(u.cooldown)}`, "warn"));
-        let first = true;
         buckets.forEach((b, i) => {
           const m = metrics[i];
           const label = b.window || "额度窗口";
@@ -945,89 +1583,81 @@
             m?.unit === "credits" && b.description?.endsWith(" credits left")
               ? b.description.replace(" credits left", "")
               : m
-                ? `${amount(m.value)}${m.unit === "uses" ? " 次" : m.unit === "%" ? "%" : ""}`
+                ? quantity(m)
                 : b.description || "未知";
           const item = box(
             "line",
-            box("row between", node("span", label), node("strong", `剩余 ${qty}`)),
+            box(
+              "row between",
+              node("span", label),
+              node("strong", b.description === "<1% used" ? "已用 <1%" : `剩余 ${qty}`),
+            ),
             node("small", `重置或到期：${value(b.resetTime)}`),
           );
           if (
+            !u.quota_stale &&
+            !a.disabled &&
+            b.description !== "<1% used" &&
             Number.isFinite(b.remainingFraction) &&
-            (m ? /^(subscription|bonus|enterprise)_/.test(m.key) : /%|\//.test(b.description || ""))
+            b.remainingFraction >= 0 &&
+            b.remainingFraction <= 1 &&
+            /^(subscription|bonus|enterprise)_/.test(m?.key)
           ) {
             const used = 1 - b.remainingFraction;
-            const meter = box(
-              "",
-              box(
-                "row between sub",
-                node("span", label),
-                node("span", "已用 " + (b.description === "<1% used" ? "<1%" : Math.round(used * 100) + "%")),
-              ),
-              progress(label + " 消耗进度", used),
-            );
-            if (first) quota.append(meter);
-            else item.append(meter);
-            first = false;
+            item.append(progress(label + " 消耗进度", used), node("small", "已用 " + percent(used)));
           }
           windows.append(item);
         });
-        quota.append(
-          node(
-            "small",
-            (u.quota_stale ? "刷新失败 · 上次快照 " : "额度快照 ") + value(u.quota_at),
-            u.quota_stale ? "warn" : "sub",
-          ),
-        );
-        detail.append(windows);
-        card.append(
-          quota,
-          detail,
-          box(
-            "row actions",
-            btn("刷新", () => run("usage", { ids: [a.id] }), !canRefresh(a)),
-            btn("签到", () => claim([a.id]), ro || !canClaim(a)),
-            btn("模型", () => {
-              selected = a.id;
-              renderAccounts();
-              get("models").focus();
-              get("models").scrollIntoView({ block: "start" });
-            }),
-            btn(
-              a.disabled ? "启用" : "禁用",
-              () => {
-                if (confirm(`确认${a.disabled ? "启用" : "禁用"} ${a.label}？`))
-                  run("status", { ids: [a.id], disabled: !a.disabled });
-              },
-              ro,
-            ),
-          ),
-        );
-        return card;
+        explain(a.label, windows);
       }
       function renderModels(rows) {
         const pane = get("models"),
           ro = data.read_only,
-          a = rows.find((x) => x.id === selected) || rows[0];
+          prefs = data.settings,
+          a = rows.find((x) => x.id === selected) || rows.find((x) => !x.disabled) || rows[0];
         const title = box("row", node("h2", "模型列表"));
         pane.replaceChildren(title);
-        if (!a) {
-          pane.append(node("p", "当前没有可显示目录的账号。", "empty"));
-          return;
+        // A temporary filter must not replace the user's preferred catalog.
+        if (!data.accounts.some((x) => x.id === selected)) selected = a.id;
+        pane.setAttribute("data-account", a.id);
+        const tools = box("row push");
+        if (rows.length > 1) {
+          const choose = node("select");
+          choose.id = "catalog";
+          choose.setAttribute("aria-label", "选择目录账号");
+          for (const x of rows) {
+            const opt = node("option", x.label);
+            opt.value = x.id;
+            choose.append(opt);
+          }
+          choose.value = a.id;
+          choose.onchange = () => {
+            selected = choose.value;
+            renderModels(rows);
+            get("catalog").focus({ preventScroll: true });
+          };
+          tools.append(choose);
         }
-        selected = a.id;
-        const choose = node("select");
-        choose.setAttribute("aria-label", "选择目录账号");
-        for (const x of rows) {
-          const opt = node("option", x.label);
-          opt.value = x.id;
-          choose.append(opt);
-        }
-        choose.value = a.id;
-        choose.onchange = () => {
-          selected = choose.value;
-          renderModels(rows);
-        };
+        const all = node("input"),
+          lab = node("label", undefined, "sub");
+        all.type = "checkbox";
+        all.id = "parameters";
+        lab.append(all, "完整参数");
+        if (a.models.length) tools.append(lab);
+        const reload = btn("刷新目录", (b) => run("catalog", { ids: [a.id] }, b), !canRefresh(a), "pill");
+        reload.id = "refresh-catalog";
+        tools.append(reload);
+        if (prefs.hidden?.length || prefs.order?.length)
+          tools.append(
+            btn(
+              "恢复默认",
+              (b) => {
+                if (confirm("恢复所有账号的默认模型显示和顺序？")) save({ hidden: [], order: [] }, b);
+              },
+              ro,
+              "pill",
+            ),
+          );
         const stale = a.stale || a.catalog_error || !a.models.length;
         title.append(
           node(
@@ -1035,51 +1665,61 @@
             a.catalog_error ? "刷新失败" : !a.models.length ? "未加载" : a.stale ? "快照过期" : "上游目录",
             "badge " + (stale ? "warn" : "ok"),
           ),
-          box(
-            "row push",
-            choose,
-            btn("刷新目录", () => run("catalog", { ids: [a.id] }), !canRefresh(a), "pill"),
-            btn(
-              "恢复默认",
-              () => {
-                if (confirm("恢复所有账号的默认模型显示和顺序？")) save({ hidden: [], order: [] });
-              },
-              ro,
-              "pill",
-            ),
-          ),
-        );
-        pane.append(
-          node(
-            "p",
-            `共 ${a.models.length} 个模型 · ${a.source || "工作目录"} · ${value(a.catalog_at)} · 隐藏和排序对全部账号生效，CPA 展示以重新注册后的权限及顺序为准。`,
-            "sub",
-          ),
+          tools,
         );
         if (!a.models.length) {
-          pane.append(node("p", "暂无目录，请刷新目录或选择其他账号。", "empty"));
+          pane.append(
+            node(
+              "p",
+              canRefresh(a)
+                ? "暂无目录，请刷新目录或选择其他账号。"
+                : "该账号暂时无法刷新目录，请查看账号状态。",
+              "empty",
+            ),
+          );
           return;
         }
-        const prefs = data.settings,
-          order = a.models.map((m) => m.id);
+        const order = a.models.map((m) => m.id),
+          visible = a.models.filter((m) => !m.hidden && !m.excluded).length;
+        const count =
+          visible === order.length ? `共 ${order.length} 个模型` : `显示 ${visible} / ${order.length} 个模型`;
+        pane.append(node("p", `${count} · ${value(a.catalog_at)} 更新 · 隐藏和排序对所有账号生效`, "sub"));
         let dragging = -1;
-        async function move(i, j) {
+        async function move(i, j, source) {
           if (ro || pending || i === j || !order[i] || !order[j]) return;
           const ids = order.slice();
           ids.splice(j, 0, ...ids.splice(i, 1));
           // Keep other accounts' positions in the shared preference list.
           let k = 0;
           const merged = (prefs.order || []).map((id) => (order.includes(id) ? ids[k++] : id));
-          if (await save({ order: merged.concat(ids.slice(k)) })) get("grip-" + order[i])?.focus();
+          if (
+            (await save({ order: merged.concat(ids.slice(k)) }, source)) &&
+            pane.getAttribute("data-account") === a.id
+          ) {
+            const grip = get("grip-" + order[i]);
+            grip?.focus({ preventScroll: true });
+            grip?.scrollIntoView({ block: "nearest" });
+          }
         }
         const head = box(
           "model heading",
-          ...["排序", "模型 / 上游键", "上下文", "推理档位", "倍率", "操作"].map((x) => node("span", x)),
+          ...["排序", "模型 ID", "倍率", "默认推理", "上下文", "操作"].map((x) => node("span", x)),
         );
         const list = box("list");
         list.setAttribute("role", "list");
+        const toggles = [];
+        function updateAll() {
+          const n = order.filter((id) => expanded.has(id)).length;
+          all.checked = n === order.length;
+          all.indeterminate = n > 0 && !all.checked;
+        }
+        all.onchange = () => {
+          for (const toggle of toggles) toggle(all.checked);
+          updateAll();
+        };
         a.models.forEach((m, i) => {
-          const handle = node("span", "⠿", "handle");
+          const handle = node("span", undefined, "handle pill");
+          handle.append(icon("grip"));
           handle.id = "grip-" + m.id;
           handle.title = "拖动排序，也可聚焦后按 ↑ / ↓";
           handle.setAttribute("aria-label", m.id + "，按上下键排序");
@@ -1088,12 +1728,12 @@
           handle.setAttribute("aria-disabled", String(ro));
           handle.tabIndex = ro ? -1 : 0;
           handle.draggable = !ro;
-          const up = btn("↑", () => move(i, i - 1), ro || !i),
-            down = btn("↓", () => move(i, i + 1), ro || i === order.length - 1);
+          const up = btn("↑ 上移", (b) => move(i, i - 1, b), ro || !i, "ghost"),
+            down = btn("↓ 下移", (b) => move(i, i + 1, b), ro || i === order.length - 1, "ghost");
           up.setAttribute("aria-label", "上移 " + m.id);
           down.setAttribute("aria-label", "下移 " + m.id);
           const spec = (name, ...content) => box("", node("span", name, "mobile"), ...content);
-          const efforts = spec("推理档位");
+          const efforts = box("row", node("span", "推理档位"));
           for (const level of m.efforts || [])
             efforts.append(
               node(
@@ -1102,39 +1742,75 @@
                 level === m.default ? "accent" : "",
               ),
             );
-          if (!m.efforts?.length) efforts.append("未知");
+          if (!m.efforts?.length) efforts.append("—");
+          const params = box(
+            "row params sub",
+            node("span", `上游键　${m.key || "—"}${m.vision ? " · 图文" : ""}`),
+            efforts,
+            box("row push", up, down),
+          );
+          params.id = "params-" + m.id;
+          const name = btn(
+            "",
+            () => {
+              toggle(params.hidden);
+              updateAll();
+            },
+            false,
+            "toggle",
+          );
+          name.id = "model-" + m.id;
+          name.append(node("code", m.id), icon("more"));
+          name.title = "展开或收起上游键和推理档位";
+          name.setAttribute("aria-controls", params.id);
+          function toggle(open) {
+            if (open) expanded.add(m.id);
+            else expanded.delete(m.id);
+            params.hidden = !open;
+            name.setAttribute("aria-expanded", String(open));
+          }
+          toggle(expanded.has(m.id));
+          toggles.push(toggle);
           const hidden = m.excluded ? "配置排除" : m.hidden ? "恢复" : "隐藏";
           const visibility = btn(
             hidden,
-            () =>
-              save({
-                hidden: m.hidden
-                  ? (prefs.hidden || []).filter((x) => x !== m.id)
-                  : [...(prefs.hidden || []), m.id],
-              }),
+            (b) =>
+              save(
+                {
+                  hidden: m.hidden
+                    ? (prefs.hidden || []).filter((x) => x !== m.id)
+                    : [...(prefs.hidden || []), m.id],
+                },
+                b,
+              ),
             ro || m.excluded,
             "pill",
           );
+          visibility.id = "visibility-" + m.id;
           visibility.setAttribute("aria-label", hidden + " " + m.id);
+          const ctx = m.context ? (m.context % 1000 ? amount(m.context) : m.context / 1000 + "K") : "—";
+          const context = spec("上下文", node("span", ctx, m.context ? "accent" : "sub"));
+          context.title = m.context ? amount(m.context) + " tokens" : "未提供";
           const row = box(
-            "model",
-            box("row", handle, up, down),
+            "entry",
             box(
-              "",
-              node("code", m.id),
-              node("small", `${m.key || "未知"}${m.vision ? " · 图文" : ""}${m.hidden ? " · 已隐藏" : ""}`),
+              "model",
+              handle,
+              name,
+              spec("倍率", node("span", m.multiplier?.replace(/\s*[xX倍]$/, "×") || "—")),
+              spec("默认推理", node("span", m.default || "—", m.default ? "accent" : "sub")),
+              context,
+              visibility,
             ),
-            spec("上下文", node("span", m.context ? amount(m.context) : "未知", m.context ? "accent" : "")),
-            efforts,
-            spec("倍率", node("span", m.multiplier || "未知")),
-            visibility,
+            params,
           );
+          row.setAttribute("data-hidden", String(!!(m.hidden || m.excluded)));
           row.setAttribute("role", "listitem");
           if (!ro) {
             handle.onkeydown = (e) => {
               if (e.key === "ArrowUp" || e.key === "ArrowDown") {
                 e.preventDefault();
-                move(i, i + (e.key === "ArrowUp" ? -1 : 1));
+                move(i, i + (e.key === "ArrowUp" ? -1 : 1), handle);
               }
             };
             handle.ondragstart = (e) => {
@@ -1148,22 +1824,31 @@
             row.ondragover = (e) => {
               if (dragging >= 0 && dragging !== i) {
                 e.preventDefault();
-                row.className = "model drop";
+                row.className = "entry drop";
               }
             };
             row.ondragleave = () => {
-              row.className = "model";
+              row.className = "entry";
             };
             row.ondrop = (e) => {
               e.preventDefault();
-              row.className = "model";
-              move(dragging, i);
+              row.className = "entry";
+              move(dragging, i, handle);
               dragging = -1;
             };
           }
           list.append(row);
         });
-        pane.append(head, list);
+        updateAll();
+        pane.append(
+          head,
+          list,
+          node(
+            "div",
+            `${a.source || "工作目录"} · 点击模型名看完整参数 · — 表示未提供 · CPA 展示以重新注册后的权限和顺序为准`,
+            "end",
+          ),
+        );
       }
     </script>
   </body>

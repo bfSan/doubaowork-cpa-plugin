@@ -169,6 +169,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
                 "window_limit_section": {
                     "window_limit_groups": [
                         {
+                            "feature_group": "monthly_quota",
                             "feature_group_name": "Subscription",
                             "window_limits": [
                                 {"total_amount": "4096", "used_amount": "2048"}
@@ -612,12 +613,9 @@ def run(exe, library, key_plugin, old):
             ref = snap["accounts"][0]["id"]
             ids = {"ids": [ref]}
             assert lab.api(BASE + "usage", ids)[ref] == "ok"
-            assert (
-                lab.api(BASE + "snapshot")["accounts"][0]["usage"]["quota"]["summary"][
-                    0
-                ]["value"]
-                == 2048
-            )
+            usage = lab.api(BASE + "snapshot")["accounts"][0]["usage"]
+            assert usage["quota"]["summary"][0]["value"] == 2048
+            assert usage["monthly"] == {"used": 2048, "total": 4096}
             assert lab.api(BASE + "import", {"records": [a]})["skipped"] == 1
             emit("auth and quota", management=True, restricted=True, duplicate=True)
             check_protocols(lab, stub)

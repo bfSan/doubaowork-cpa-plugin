@@ -196,6 +196,60 @@ func TestNoFalseCheckinSuccess(t *testing.T) {
 		}
 	}
 }
+func TestPanelMonthlyUsage(t *testing.T) {
+	testStore(t)
+	c := testCredential()
+	raw, _ := json.Marshal(c)
+	ctl := testControl(t, map[string][]byte{"example.json": raw})
+	snapshot := func() *monthlyUsage {
+		r := ctl.manage(pluginapi.ManagementRequest{Method: "GET", Path: managementRoot + "snapshot"})
+		var s struct {
+			Accounts []struct{ Usage accountObservation }
+		}
+		if r.StatusCode != 200 || json.Unmarshal(r.Body, &s) != nil || len(s.Accounts) != 1 {
+			t.Fatal("invalid panel snapshot")
+		}
+		return s.Accounts[0].Usage.Monthly
+	}
+	window := doubaoWindowLimit{
+		UsedAmount: json.RawMessage(`250.25`), TotalAmount: json.RawMessage(`"1,000"`),
+		StartTime: json.RawMessage(`1000`), EndTime: json.RawMessage(`4102444800000`),
+	}
+	section := &doubaoLimitSection{WindowLimitGroups: []doubaoLimitGroup{
+		{FeatureGroup: "monthly_quota", WindowLimits: []doubaoWindowLimit{window}},
+	}}
+	record := func(s doubaoQuotaSummaryData) *monthlyUsage {
+		observeBalance(c.UID, normalizeDoubaoQuota(s, doubaoQuotaOverviewData{}, nil), s)
+		return snapshot()
+	}
+	m := record(doubaoQuotaSummaryData{
+		WindowLimitSection: section, IncentiveQuotaSection: section, EnterpriseWindowLimitSection: section,
+	})
+	if m == nil || m.Used != 250.25 || m.Total != 1000 || m.Start != "1970-01-01T00:16:40Z" || m.End != "2100-01-01T00:00:00Z" {
+		t.Fatalf("wrong monthly window: %+v", m)
+	}
+	if record(doubaoQuotaSummaryData{IncentiveQuotaSection: section}) != nil {
+		t.Fatal("old or bonus window counted as monthly")
+	}
+	expired, future, over := window, window, window
+	expired.EndTime = window.StartTime
+	future.StartTime = window.EndTime
+	over.UsedAmount = json.RawMessage(`1001`)
+	for name, windows := range map[string][]doubaoWindowLimit{
+		"duplicate": {window, window}, "percentage": {{UsedPercent: json.RawMessage(`20`)}},
+		"expired": {expired}, "future": {future}, "over limit": {over},
+	} {
+		section.WindowLimitGroups[0].WindowLimits = windows
+		if record(doubaoQuotaSummaryData{WindowLimitSection: section}) != nil {
+			t.Fatalf("%s window counted", name)
+		}
+	}
+	section.WindowLimitGroups[0].WindowLimits = []doubaoWindowLimit{expired, window, future}
+	if active := record(doubaoQuotaSummaryData{WindowLimitSection: section}); active == nil || *active != *m {
+		t.Fatal("failed to select the only active window")
+	}
+}
+
 func TestQuotaPauseRecoveryPerAccount(t *testing.T) {
 	dir := testStore(t)
 	a, b := testCredential(), testCredential()
