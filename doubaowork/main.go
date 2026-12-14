@@ -97,6 +97,7 @@ func cliproxyPluginFree(ptr unsafe.Pointer, size C.size_t) {
 //export cliproxyPluginShutdown
 func cliproxyPluginShutdown() {
 	stopWorker()
+	forgetConversations("")
 	closeAllFlows()
 }
 

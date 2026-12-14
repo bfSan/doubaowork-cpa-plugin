@@ -9,17 +9,19 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const managementRoot = "/v0/management/plugins/doubaowork/"
 
-var managementMethods = map[string]string{"snapshot": "GET", "settings": "POST", "import": "POST", "status": "POST", "usage": "POST", "catalog": "POST", "checkin": "POST"}
+var managementMethods = map[string]string{"snapshot": "GET", "settings": "POST", "import": "POST", "status": "POST", "usage": "POST", "activity": "POST", "catalog": "POST", "checkin": "POST", "rename": "POST", "effort": "POST"}
 
 func managementRoutes() []map[string]string {
 	var routes []map[string]string
-	for _, k := range []string{"snapshot", "settings", "import", "status", "usage", "catalog", "checkin"} {
+	for _, k := range []string{"snapshot", "settings", "import", "status", "usage", "activity", "catalog", "checkin", "rename", "effort"} {
 		routes = append(routes, map[string]string{"method": managementMethods[k], "path": managementRoot + k})
 	}
 	return routes
@@ -184,6 +186,10 @@ func (ctl control) importNew(records []json.RawMessage) (int, int, error) {
 		}
 	}
 	for i, item := range fresh {
+		c, err := readCredential(item.StorageJSON)
+		if err != nil || forgetConversations(accountKey(c.UID)) != nil {
+			return i, len(records) - len(fresh), errVault
+		}
 		if err := ctl.save(item.FileName, item.StorageJSON); err != nil {
 			return i, len(records) - len(fresh), err
 		}
@@ -205,7 +211,7 @@ func accountView(a localAccount) map[string]any {
 	if a.entry.Unavailable && state == "ready" {
 		state = "unavailable"
 	}
-	if o.Paused {
+	if o.Paused && state == "ready" {
 		state = "quota_exhausted"
 	}
 	expires := a.c.sessionExpiry()
@@ -219,12 +225,37 @@ func accountView(a localAccount) map[string]any {
 	cached := modelCache[a.c.UID]
 	modelCacheMu.Unlock()
 	models := []map[string]any{}
-	settings := policySnapshot().Settings
-	for _, m := range applyModelOrder(cached.models, false) {
-		models = append(models, map[string]any{"id": m.ID, "name": m.Name, "key": m.Key, "context": m.Context, "efforts": m.EffortOrder, "default": m.DefaultEffort, "multiplier": multiplierRE.FindString(m.Tag), "vision": m.Vision, "hidden": containsString(settings.Hidden, m.ID), "excluded": len(filterExcludedModels([]doubaoModel{m})) == 0})
-	}
+	j := policySnapshot()
 	k := a.key()
-	return map[string]any{"id": k, "label": "Work · " + strings.ToUpper(k[:6]), "state": state, "disabled": a.disabled(), "expires": expires, "models": models, "source": "brief_list / office", "catalog_at": cached.at, "stale": cached.stale || nowFunc().Sub(cached.at) > modelCacheTTL, "catalog_error": cached.failure, "usage": o, "checkin": policySnapshot().Checkins[k]}
+	if workDate(o.Activity.At) != workDate(nowFunc()) {
+		o.Activity = activityView{}
+	}
+	for _, m := range applyModelOrder(cached.models, false) {
+		models = append(models, map[string]any{
+			"id": m.ID, "name": m.Name, "key": m.Key, "context": m.Context,
+			"efforts": m.EffortOrder, "default": m.DefaultEffort, "override": j.effort(k, m),
+			"multiplier": multiplierRE.FindString(m.Tag), "vision": false,
+			"hidden": containsString(j.Settings.Hidden, m.ID), "excluded": len(filterExcludedModels([]doubaoModel{m})) == 0,
+		})
+	}
+	return map[string]any{
+		"id": k, "label": firstNonEmpty(j.Aliases[k], "Work · "+strings.ToUpper(k[:6])), "alias": j.Aliases[k],
+		"state": state, "disabled": a.disabled(), "expires": expires, "models": models, "source": "brief_list / office",
+		"catalog_at": cached.at, "stale": cached.stale || nowFunc().Sub(cached.at) > modelCacheTTL,
+		"catalog_error": cached.failure, "usage": o, "checkin": j.Checkins[k],
+	}
+}
+
+func validAlias(name string) bool {
+	if utf8.RuneCountInString(name) > 32 {
+		return false
+	}
+	for _, r := range name {
+		if r == utf8.RuneError || !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
 }
 func adminJSON(status int, data any) pluginapi.ManagementResponse {
 	b, _ := json.Marshal(data)
@@ -244,6 +275,9 @@ func (ctl control) manage(r pluginapi.ManagementRequest) pluginapi.ManagementRes
 	var cmd struct {
 		IDs      []string          `json:"ids"`
 		Disabled *bool             `json:"disabled"`
+		Alias    *string           `json:"alias"`
+		Model    string            `json:"model"`
+		Effort   *string           `json:"effort"`
 		Settings *preferences      `json:"settings"`
 		Records  []json.RawMessage `json:"records"`
 		Confirm  bool              `json:"confirm"`
@@ -257,7 +291,7 @@ func (ctl control) manage(r pluginapi.ManagementRequest) pluginapi.ManagementRes
 		if d.Decode(&cmd) != nil {
 			return adminFailure(400, "invalid_body")
 		}
-		if getConfig().ReadOnly && action != "catalog" && action != "usage" {
+		if getConfig().ReadOnly && action != "catalog" && action != "usage" && action != "activity" {
 			return adminFailure(403, "read_only")
 		}
 	}
@@ -291,7 +325,8 @@ func (ctl control) manage(r pluginapi.ManagementRequest) pluginapi.ManagementRes
 		for _, a := range list {
 			views = append(views, accountView(a))
 		}
-		return adminJSON(200, map[string]any{"accounts": views, "version": pluginVersion, "settings": policySnapshot().Settings, "concurrency": getConfig().MaxConcurrency, "read_only": getConfig().ReadOnly, "today": workDate(nowFunc())})
+		cfg := getConfig()
+		return adminJSON(200, map[string]any{"accounts": views, "version": pluginVersion, "settings": policySnapshot().Settings, "concurrency": cfg.MaxConcurrency, "max_prompt_kib": cfg.MaxPromptKiB, "read_only": cfg.ReadOnly, "today": workDate(nowFunc())})
 	}
 	if len(cmd.IDs) == 0 || len(cmd.IDs) > 40 || action == "status" && (len(cmd.IDs) != 1 || cmd.Disabled == nil) || action == "checkin" && !cmd.Confirm {
 		return adminFailure(400, "invalid_selection")
@@ -304,6 +339,63 @@ func (ctl control) manage(r pluginapi.ManagementRequest) pluginapi.ManagementRes
 	}
 	if len(selected) != len(cmd.IDs) {
 		return adminFailure(404, "unknown_account")
+	}
+	if action == "rename" || action == "effort" {
+		if len(selected) != 1 {
+			return adminFailure(400, "invalid_selection")
+		}
+		a := selected[0]
+		key := a.key()
+		if action == "rename" {
+			if cmd.Alias == nil || !validAlias(*cmd.Alias) {
+				return adminFailure(400, "invalid_alias")
+			}
+			name := strings.TrimSpace(*cmd.Alias)
+			err = updatePolicy(func(j *journal) bool {
+				if name == "" {
+					delete(j.Aliases, key)
+				} else {
+					j.Aliases[key] = name
+				}
+				return true
+			})
+		} else {
+			if cmd.Effort == nil || !modelIDPattern.MatchString(cmd.Model) {
+				return adminFailure(400, "invalid_effort")
+			}
+			level := *cmd.Effort
+			if level != "" {
+				models, ok := cachedList(a.c.UID)
+				if !ok {
+					return adminFailure(409, "refresh_catalog")
+				}
+				valid := false
+				for _, m := range filterExcludedModels(models) {
+					if m.ID == cmd.Model && m.Levels[level] != 0 {
+						valid = true
+						break
+					}
+				}
+				if !valid {
+					return adminFailure(400, "invalid_effort")
+				}
+			}
+			err = updatePolicy(func(j *journal) bool {
+				if level == "" {
+					delete(j.Efforts[key], cmd.Model)
+				} else {
+					if j.Efforts[key] == nil {
+						j.Efforts[key] = make(map[string]string)
+					}
+					j.Efforts[key][cmd.Model] = level
+				}
+				return true
+			})
+		}
+		if err != nil {
+			return adminFailure(503, "state_unavailable")
+		}
+		return adminJSON(200, map[string]string{key: "ok"})
 	}
 	results := map[string]string{}
 	for _, a := range selected {
@@ -321,8 +413,16 @@ func (ctl control) manage(r pluginapi.ManagementRequest) pluginapi.ManagementRes
 			}
 			raw["disabled"], _ = json.Marshal(*cmd.Disabled)
 			merged, _ := json.Marshal(raw)
+			// A failed vault must not prevent disabling an account. Before enabling
+			// it again, finish invalidating any sessions left by a previous failure.
+			if !*cmd.Disabled && a.disabled() && forgetConversations(k) != nil {
+				return adminFailure(503, "state_unavailable")
+			}
 			if ctl.save(a.entry.Name, merged) != nil {
 				return adminFailure(503, "save_failed")
+			}
+			if *cmd.Disabled && forgetConversations(k) != nil {
+				return adminFailure(503, "disabled_state_unavailable")
 			}
 		case "catalog":
 			if _, err := reloadModels(ctl.sender, a.c); err != nil {
@@ -331,7 +431,11 @@ func (ctl control) manage(r pluginapi.ManagementRequest) pluginapi.ManagementRes
 		case "usage":
 			if _, err := quotaFetch(pluginapi.QuotaFetchRequest{StorageJSON: a.raw}, ctl.sender); err != nil {
 				results[k] = "quota_unavailable"
+			} else if !policySnapshot().Checkins[k].blocks(workDate(nowFunc())) {
+				readActivity(a, ctl.sender, nowFunc())
 			}
+		case "activity":
+			results[k], _ = readActivity(a, ctl.sender, nowFunc())
 		case "checkin":
 			results[k] = claim(a, ctl.sender, nowFunc())
 		}

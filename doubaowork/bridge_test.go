@@ -10,29 +10,18 @@ import (
 const weatherTool = `{"type":"function","function":{"name":"temperature","parameters":{"type":"object","required":["place"]}}}`
 const goodCall = `<doubao_tool_call>{"name":"temperature","arguments":{"place":"A"}}</doubao_tool_call>`
 
-func TestToolSplitAndRoundtrip(t *testing.T) {
-	chat, e := parseChatRequest([]byte(`{"messages":[{"role":"user","content":"compare"}],"tools":[` + weatherTool + `],"tool_choice":"required"}`))
-	if e != nil {
-		t.Fatal(e)
+func TestToolHistoryWithoutTextBridge(t *testing.T) {
+	chat, e := parseChatRequest([]byte(`{"messages":[{"role":"user","content":"compare"}],"tools":[` + weatherTool + `],"tool_choice":"auto"}`))
+	if e != nil || chat.Messages[0].Content != "compare" {
+		t.Fatal("tool in prompt", e)
 	}
-	batch := goodCall + "\n" + goodCall
-	for i := 0; i <= len(batch); i++ {
-		w := newStreamAnswer("demo", chat)
-		for _, x := range []string{batch[:i], batch[i:]} {
-			if len(w.frames(doubaoEvent{Content: x})) > 0 {
-				t.Fatal("streamed unvalidated call")
-			}
-		}
-		frames, err := w.finishFrames()
-		if err != nil || len(frames) != 3 || strings.Count(string(frames[0]), `"name":"temperature"`) != 2 || !strings.Contains(string(frames[1]), `"finish_reason":"tool_calls"`) {
-			t.Fatalf("split %d failed", i)
-		}
-	}
-	reply, err := decodeReply(batch, chat)
-	if err != nil || len(reply.ToolCalls) != 2 || reply.ToolCalls[0].ID == reply.ToolCalls[1].ID {
-		t.Fatal("call pairing")
-	}
-	history := []normalizedMessage{{Role: "assistant", ToolCalls: reply.ToolCalls}, {Role: "tool", ToolCallID: reply.ToolCalls[1].ID, Content: "15"}, {Role: "tool", ToolCallID: reply.ToolCalls[0].ID, Content: "22"}}
+	var first chatToolCall
+	first.ID = "a"
+	first.Function.Name = "temperature"
+	first.Function.Arguments = `{"place":"A"}`
+	second := first
+	second.ID = "b"
+	history := []normalizedMessage{{Role: "assistant", ToolCalls: []chatToolCall{first, second}}, {Role: "tool", ToolCallID: "b", Content: "15"}, {Role: "tool", ToolCallID: "a", Content: "22"}}
 	if err := validateTurns(history, nil, "auto", "", false); err != nil {
 		t.Fatal(err)
 	}
@@ -43,32 +32,35 @@ func TestToolSplitAndRoundtrip(t *testing.T) {
 	if validateTurns(history, nil, "auto", "", false) == nil {
 		t.Fatal("accepted duplicate tool result")
 	}
-	for _, bad := range []string{goodCall[:len(goodCall)-1], goodCall + "text", strings.ReplaceAll(goodCall, "temperature", "unknown"), strings.ReplaceAll(goodCall, "place", "x"), `{"tool_calls":[{"name":"temperature","arguments":"short"}]}`, `{"tool_calls":[{"name":"temperature","arguments":null}]}`} {
-		if _, e := decodeReply(bad, chat); e == nil {
-			t.Fatal("accepted invalid call")
+	batch := goodCall + goodCall
+	for i := 0; i <= len(batch); i++ {
+		w := newStreamAnswer("demo", chat)
+		frames := w.frames(doubaoEvent{Content: batch[:i]})
+		frames = append(frames, w.frames(doubaoEvent{Content: batch[i:]})...)
+		end, e := w.finishFrames()
+		if e != nil {
+			t.Fatal(e)
 		}
-	}
-	chat.ParallelToolCalls = false
-	if _, e := decodeReply(batch, chat); e == nil {
-		t.Fatal("clipped calls instead of rejecting")
+		for _, f := range append(frames, end...) {
+			if strings.Contains(string(f), `"tool_calls"`) {
+				t.Fatal("text created tool calls")
+			}
+		}
 	}
 }
 func TestStrictStreamEndAndRedaction(t *testing.T) {
-	clearModelCache()
-	t.Cleanup(clearModelCache)
-	c := testCredential()
-	storeList(c.UID, fallbackModels())
-	cred, _ := json.Marshal(c)
 	const delta = "event: CHUNK_DELTA\ndata: {\"text\":\"result\"}\n\n"
 	const done = "event: SSE_REPLY_END\ndata: {\"end_type\":1,\"msg_finish_attr\":{\"brief\":\"result\"}}\n\n"
 	for _, v := range []struct {
 		s  string
 		ok bool
-	}{{delta, false}, {delta + done, true}, {done, true}, {delta + "event: CHUNK_DELTA\ndata: {\n\n" + done, false}} {
+	}{{delta, false}, {delta + done, false}, {done, false}, {done + genEnd, false}, {delta + done + genEnd, true}, {done + delta + genEnd, true}, {delta + genEnd + genEnd, true}, {delta + "event: CHUNK_DELTA\ndata: {\n\n" + done + genEnd, false}} {
 		n := 0
-		resp, err := execute(pluginapi.ExecutorRequest{Model: "doubao-auto", StorageJSON: cred, Payload: []byte(`{"messages":[{"role":"user","content":"test"}]}`)}, fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		resp, err := execute(chatFixture(t), fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 			n++
-			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(v.s)}, nil
+			b := inspectWire(t, req)
+			prefix := strings.TrimSuffix(nativeReply(b.Meta.Local, b.Messages[0].Local, 1, 2), genText+genEnd)
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(prefix + v.s)}, nil
 		}))
 		if (err == nil) != v.ok || n != 1 {
 			t.Fatalf("ok %t, got %v requests %d", v.ok, err, n)
@@ -81,6 +73,50 @@ func TestStrictStreamEndAndRedaction(t *testing.T) {
 		t.Fatal("upstream leak")
 	}
 }
+
+func TestReplyFinishIsIdempotent(t *testing.T) {
+	plan, release, err := beginRequest(chatFixture(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	const msg = "event: SSE_REPLY_END\ndata: {\"end_type\":1,\"msg_finish_attr\":{\"brief\":\"never emit\"}}\n\n"
+	const answer = "event: SSE_REPLY_END\ndata: {\"end_type\":2,\"answer_finish_attr\":{\"has_suggest\":false}}\n\n"
+	for _, order := range []string{msg + answer + genEnd, msg + genEnd + answer, genEnd + msg + answer, msg + answer + genEnd + genEnd} {
+		sse := strings.TrimSuffix(nativeReply(plan.Turn.local, plan.Turn.queries[0], 1, 2), genEnd) + order
+		for _, width := range []int{1, len(sse)} {
+			p := newDoubaoEvents()
+			p.turn = plan.Turn
+			var events []doubaoEvent
+			for i := 0; i < len(sse); i += width {
+				events = append(events, p.feed([]byte(sse[i:min(i+width, len(sse))]))...)
+			}
+			events = append(events, p.flush()...)
+			if len(events) != 2 || events[0] != (doubaoEvent{Content: "answer"}) || events[1] != (doubaoEvent{Done: true}) || p.cursor.index != 2 {
+				t.Fatalf("expected exactly one reply and finish; got %+v", events)
+			}
+		}
+	}
+}
+
+func TestRejectConflictingEndTail(t *testing.T) {
+	for _, extra := range []string{`{"end_type":3,"conversation_id":"123"}`, `{"end_type":1,"section_id":"88"}`, `{"end_type":2,"text":"late"}`, `{"end_type":3,"error_code":710020202}`, `{"end_type":3,"tool_calls":[{}]}`, `{"end_type":3,"meta":{"user_type":2,"index_in_conv":99}}`, `{"end_type":4}`, `{}`} {
+		req := chatFixture(t)
+		_, err := execute(req, fakeSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			b := inspectWire(t, r)
+			sse := nativeReply(b.Meta.Local, b.Messages[0].Local, 1, 2) + "event: SSE_REPLY_END\ndata: " + extra + "\n\n"
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(sse)}, nil
+		}))
+		if err == nil {
+			t.Fatal("accepted conflicting end marker", extra)
+		}
+		req.Payload = []byte(secondTurn)
+		if _, _, err := beginRequest(req, nil); statusOf(err) != 409 {
+			t.Fatal("advanced session despite conflicting tail", err)
+		}
+	}
+}
+
 func TestUntrustedImagesNotSent(t *testing.T) {
 	for _, src := range []string{"file:///private", "http://127.0.0.1/a", "https://localhost/a", "https://10.0.0.1/a", "data:image/png;base64,bm90LXBuZw=="} {
 		_, err := prepareImages([]byte(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"`+src+`"}}]}]}`), testCredential(), fakeSender(func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {

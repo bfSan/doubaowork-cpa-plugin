@@ -80,6 +80,31 @@ func TestParseBriefListModelsAndUpgradeSkip(t *testing.T) {
 	}
 }
 
+func TestWorkCatalogDoesNotSelectChat(t *testing.T) {
+	var catalog menuConfV2
+	mode := briefModeItem{AgentMode: 1, ModeID: []byte(`1`)}
+	mode.ModelList.ItemList = []briefModelItem{{ModelItemKey: "9"}}
+	catalog.ModeList.ItemList = []briefModeItem{mode}
+	if len(parseMenuConfV2(catalog)) != 0 {
+		t.Fatal("accepted unnamed mode based on agent alone")
+	}
+	mode.ModeID = []byte(`"3"`)
+	chat := mode
+	chat.AgentMode, chat.DefaultConversationMode = 2, "office"
+	catalog.ModeList.ItemList = []briefModeItem{chat}
+	if len(parseMenuConfV2(catalog)) != 0 {
+		t.Fatal("accepted chat agent under office label")
+	}
+	catalog.ModeList.ItemList = append(catalog.ModeList.ItemList, mode)
+	if got := parseMenuConfV2(catalog); len(got) != 1 || got[0].ModeID != "3" || got[0].AgentMode != 1 {
+		t.Fatal("missed legacy Work catalog")
+	}
+	mode.ModelList.ItemList[0].AgentMode = &chat.AgentMode
+	if len(parseMenuConfV2(catalog)) != 0 {
+		t.Fatal("accepted chat-only item in Work catalog")
+	}
+}
+
 func TestParseSSRModelsFallback(t *testing.T) {
 	html := `<html><script>window.__DATA__ = {"modeSelectData": {"menuConfV2": {"mode_list": {"item_list": [{"mode_id": "3", "agent_mode": 1, "default_conversation_mode": "office", "model_list": {"item_list": [{"model_item_key": "person-qwen4-max", "name": "Qwen 4 Max", "item_id": 10001, "conversation_mode_list": ["office"], "model_extra_params": {"total_window_size": "300000"}, "reasoning_effort_config": {"default_level": 5, "option_list": [{"level": 3}, {"level": 5}, {"level": 6}]}}]}}]}}}};</script></html>`
 	models := parseSSRModels(html)

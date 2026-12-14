@@ -1,7 +1,7 @@
 """CPA v8 integration tests. Only synthetic credentials. All outgoing requests
 terminate on a local fixture; no upstream, machine-wide CA or plugin test flags.
-Run: python3 tests/host.py /path/to/cli-proxy-api /path/to/doubaowork.so
-       /path/to/key-model-access.so /path/to/omc-doubaowork-oauth.so
+Smoke: python3 tests/host.py /path/to/cli-proxy-api /path/to/doubaowork.so
+For the upgrade suite append /path/to/key-model-access.so /path/to/omc-doubaowork-oauth.so
 """
 
 import contextlib
@@ -11,8 +11,10 @@ import http.server
 import json
 import os
 import pathlib
+import runpy
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -21,8 +23,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-
-import yaml
+import uuid
 
 Path = pathlib.Path
 os.umask(0o077)
@@ -35,6 +36,8 @@ CHAT = "/v1/chat/completions"
 RESPONSE = "/v1/responses"
 CLAUDE = "/v1/messages"
 HOST = "127.0.0.1"
+RELAY = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/relay_config.py"))
+API_MODEL = RELAY["ALIAS"]
 
 
 def digest(s):
@@ -112,13 +115,13 @@ def catalog():
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
-    """Closed local HTTPS fixture for a single host. Never forwards traffic."""
+    """Closed local HTTPS fixture for two known hosts. Never forwards traffic."""
 
     def log_message(self, *args):
         pass
 
     def do_CONNECT(self):
-        if self.path != "www.doubao.com:443" or self.client_address[0] != HOST:
+        if self.path not in ("www.doubao.com:443", "ark.cn-beijing.volces.com:443") or self.client_address[0] != HOST:
             category = next(
                 (
                     k
@@ -139,8 +142,82 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         with self.server.tls.wrap_socket(self.connection, server_side=True) as stream:
-            Stub(stream, self.client_address, self.server)
+            handler = ArkStub if self.path.startswith("ark.") else Stub
+            handler(stream, self.client_address, self.server)
         self.close_connection = True
+
+
+class ArkStub(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        assert self.path == "/api/v3/chat/completions"
+        assert self.headers.get("Authorization") == "Bearer " + self.server.ark_key
+        assert not self.headers.get("Cookie") and not self.headers.get("x-api-key")
+        size = int(self.headers["Content-Length"])
+        assert 0 < size <= 500000
+        raw = self.rfile.read(size)
+        req = json.loads(raw)
+        assert req["model"] == "ep-synthetic" and b"local_permissions" not in raw
+        assert not any(k.encode() in raw for k in self.server.client_keys)
+        self.server.ark_posts += 1
+        msgs = req["messages"]
+        last = msgs[-1]
+        if last["content"] in ("FAIL_401", "FAIL_429"):
+            self.send_response(int(last["content"][-3:]))
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"synthetic rejection"}}')
+            return
+        answer = {"role": "assistant", "content": "SYNTHETIC_OK"}
+        finish = "stop"
+        if last["role"] == "tool":
+            called, = msgs[-2]["tool_calls"]
+            assert called["id"] == last["tool_call_id"] and called["id"] in self.server.issued
+            assert last["content"] == "ANSWER_17" and msgs[-3]["content"] == "READ_NUMBER"
+            assert json.loads(called["function"]["arguments"]) == {"n": 17}
+            answer["content"] = "RESUMED_OK"
+        elif last["content"] == "  literal {x}\n第二行 ":
+            assert msgs == [dict(role="system", content="KEEP_CONTEXT"),
+                            dict(role="user", content="earlier"),
+                            dict(role="assistant", content="previous reply"), last]
+            assert not any(k in req for k in ("conversation_id", "session_id", "previous_response_id"))
+        elif last["content"] == "READ_NUMBER":
+            tools = req["tools"]
+            assert tools[-1]["function"]["name"] == "read_number"
+            assert tools[-1]["function"]["parameters"]["required"] == ["n"]
+            if len(tools) == 132:
+                assert msgs[0] == {"role":"system", "content":"KEEP_CONTEXT"}
+                assert req["tool_choice"] == "required" and req["parallel_tool_calls"] is False
+            else:
+                assert len(tools) == 2
+            cid = "call_fixture_%d" % self.server.ark_posts
+            self.server.issued.add(cid)
+            call = dict(type="function", id=cid, function=dict(name="read_number", arguments='{"n":17}'))
+            if req.get("stream"):
+                call["index"] = 0
+            answer = dict(role="assistant", tool_calls=[call])
+            finish = "tool_calls"
+        else:
+            assert last["content"] in ("SYNTHETIC", "SYNTHETIC_LOW", "USE_LOCAL_FIXTURE")
+            if last["content"] == "USE_LOCAL_FIXTURE":
+                assert req["tool_choice"] == "none"
+        stream = req.get("stream", False)
+        meta = dict(id="chatcmpl-test", created=1700000000, model=req["model"],
+                    object="chat.completion.chunk" if stream else "chat.completion")
+        usage = dict(prompt_tokens=17, completion_tokens=4, total_tokens=21)
+        if stream:
+            frames = [dict(meta, choices=[dict(index=0, delta=answer, finish_reason=None)]),
+                      dict(meta, choices=[dict(index=0, delta={}, finish_reason=finish)], usage=usage)]
+            body = ("".join("data: " + json.dumps(f) + "\n\n" for f in frames) + "data: [DONE]\n\n").encode()
+        else:
+            body = json.dumps(dict(meta, choices=[dict(index=0, message=answer, finish_reason=finish)], usage=usage)).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 class Stub(http.server.BaseHTTPRequestHandler):
@@ -182,11 +259,14 @@ class Stub(http.server.BaseHTTPRequestHandler):
             data = {"current_subscription": {"display": {"short_name": "Sample"}}}
         elif path.endswith("/card/list/"):
             data = {"cards": []}
+        elif path.endswith("/landing/get"):
+            assert json.loads(raw) == {}
+            self.server.probes += 1
+            data = dict(chosen_type=3, landing_cards=[dict(card_style=1, title="Daily", card_code="current", card_id="1", campaign_group_code="season_7", buttons=[dict(button_id="tap", content="Check in", interaction_type=2)])])
         elif path.endswith("/landing/checkin"):
+            assert self.server.probes >= 2 and json.loads(raw) == {"scene":"season_7"}
             self.server.checkins += 1
             data = {"checked_in": True}
-        elif path == "/im/conversation/batch_del_user_conv":
-            self.server.deletes.append(json.loads(raw))
         elif path == "/chat/completion":
             typ = "text/event-stream"
             request = json.loads(raw)
@@ -195,38 +275,71 @@ class Stub(http.server.BaseHTTPRequestHandler):
             assert (
                 opt["agent_mode"] == 1 and opt["model_config"]["model_item_key"] == "9"
             )
-            assert opt["need_create_conversation"] and not meta["conversation_id"]
-            assert not opt.get("connector_info_list")
-            assert meta["local_conversation_id"] not in self.server.histories
-            self.server.histories.add(meta["local_conversation_id"])
-            text = request["messages"][0]["content_block"][-1]["content"]["text_block"][
-                "text"
-            ]
+            self.server.efforts.append((opt["model_config"]["reasoning_effort"], opt["aggregate_params"]["reasoning_effort"]))
+            msg, = request["messages"]
+            def literal(item):
+                block, = item["content_block"]
+                assert block["block_type"] == 10000
+                return block["content"]["text_block"]["text"]
+            text = literal(msg)
+            query = msg["local_message_id"]
+            assert uuid.UUID(query).version == 4 and query not in self.server.histories
+            self.server.histories.add(query)
+            history = opt.get("history_messages", [])
+            assert not meta.get("local_permissions") and not opt.get("connector_info_list")
+            assert "ext" not in opt and "localConnectors" not in raw.decode()
+            assert "session_id" not in request and "synthetic-session" not in raw.decode()
+            if text == "IN_FLIGHT":
+                assert not history and opt["need_create_conversation"] is True
+                self.server.in_flight.set()
+                self.server.interrupted.wait(10)
+                return
+            assert text in ("FIRST", "NEXT", "LAST", "TRUNCATED")
+            assert not history and not request.get("tools") and "tool_choice" not in request
+            ack = {"ack_client_meta": {}, "query_list": [{"local_message_id": query, "question_id": "q" + query}]}
+            i = ("FIRST", "NEXT", "LAST").index(text) if text != "TRUNCATED" else 0
+            if text != "TRUNCATED":
+                assert self.server.native == i
+                self.server.native += 1
+            assert opt["message_storage_type"] == 0 and opt["need_create_conversation"] == (i == 0)
+            assert opt["conversation_init_option"]["need_ack_conversation"] is True
+            cid = "38000000000000001" if text != "TRUNCATED" else "38000000000000002"
+            assert meta["last_message_index"] == 2*i
+            assert meta["conversation_id"] == (cid if i else "") and meta["last_section_id"] == ("77" if i else "")
+            ack["ack_client_meta"] = {"conversation_id": cid, "section_id": "77"}
+            if i == 0:
+                assert meta["local_conversation_id"].startswith("local_")
+                assert opt["conversation_mode"] == 2 and opt["conversation_init_ext"]["mode_id"] == "3"
+                assert json.loads(opt["conversation_init_ext"]["agent_task_param"]) == {"runtime_type": 1}
+                ack["ack_client_meta"]["local_conversation_id"] = meta["local_conversation_id"]
+            ack["query_list"][0]["message_index"] = 2*i+1
+            position = dict(meta=dict(conversation_id=cid, section_id="77", user_type=2, index_in_conv=str(2*i+2)))
+            if not opt["need_create_conversation"]:
+                assert "local_conversation_id" not in meta and "conversation_init_ext" not in opt
+                assert "conversation_mode" not in opt and opt["aggregate_params"]["conversation_mode"] == ""
+                assert "sub_conv_firstmet_type" not in request["ext"]
+            task = {"runtime_type": 1, "agent_task_param": {"runtime_type": 1}}
+            assert opt["general_task_param"] == task
+            assert json.loads(request["ext"]["general_task_param"]) == task
             parts = ["SYN", "THETIC_OK"]
-            if "USE_LOCAL_FIXTURE" in text and "ANSWER_17" not in text:
-                assert "read_number" in text
-                parts = [
-                    "<doubao_tool_",
-                    'call>{"name":"read_number","arguments":{"n":17}}</doubao_tool_call>',
-                ]
-            if "ANSWER_17" in text:
-                assert "tool_call_id" in text
-                parts = ["ROUNDTRIP_OK"]
-            if "BAD_ARGS" in text:
-                parts = [
-                    '<doubao_tool_call>{"name":"read_number","arguments":null}</doubao_tool_call>'
-                ]
-            ack = {"ack_client_meta": {
-                "conversation_id": str(38000000000000000 + len(self.server.histories)),
-                "local_conversation_id": meta["local_conversation_id"],
-            }}
+            msg_end = {"end_type": 1, "msg_finish_attr": {"brief": "partial"}}
+            answer_end = {"end_type": 2, "answer_finish_attr": {"has_suggest": False}}
+            reply_end = {"end_type": 3}
+            # Synthetic order permutations; never turn a missing ReplyFinish into success.
+            ends = [msg_end, answer_end] if text == "TRUNCATED" else (
+                [msg_end, answer_end, reply_end, reply_end],
+                [msg_end, reply_end, answer_end],
+                [msg_end, answer_end, reply_end],
+            )[i % 3]
             body = "event: SSE_ACK\r\ndata: " + json.dumps(ack) + "\r\n\r\n"
+            if position:
+                body += "event: STREAM_MSG_NOTIFY\r\ndata: " + json.dumps(position) + "\r\n\r\n"
             body += "".join(
                 "event: CHUNK_DELTA\r\ndata: " + json.dumps({"text": x}) + "\r\n\r\n"
                 for x in parts
             )
-            if "TRUNCATED" not in text:
-                body += 'event: SSE_REPLY_END\r\ndata: {"end_type":3}\r\n\r\n'
+            for end in ends:
+                body += "event: SSE_REPLY_END\r\ndata: " + json.dumps(end) + "\r\n\r\n"
             body = body.encode()
         else:
             self.server.unknown += 1
@@ -263,7 +376,7 @@ def fixture(root):
             "-subj",
             "/CN=www.doubao.com",
             "-addext",
-            "subjectAltName=DNS:www.doubao.com",
+            "subjectAltName=DNS:www.doubao.com,DNS:ark.cn-beijing.volces.com",
         ],
         check=True,
         stdout=subprocess.DEVNULL,
@@ -273,9 +386,15 @@ def fixture(root):
         stub.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         stub.tls.load_cert_chain(cert, key)
         stub.histories = set()
-        stub.deletes = []
+        stub.efforts = []
+        stub.ark_key = secrets.token_hex(24)
+        stub.ark_posts = 0
+        stub.issued = set()
+        stub.native = 0
+        stub.in_flight = threading.Event()
+        stub.interrupted = threading.Event()
         stub.blocked = {}
-        stub.unknown = stub.catalogs = stub.checkins = 0
+        stub.unknown = stub.catalogs = stub.checkins = stub.probes = 0
         thread = threading.Thread(target=stub.serve_forever, daemon=True)
         thread.start()
         try:
@@ -298,14 +417,19 @@ class Lab:
         self.key_plugin = key_plugin
         self.admin, self.user, self.limited = self.keys
 
-    def call(self, path, body=None, token=None, timeout=20):
+    def call(self, path, body=None, token=None, timeout=20, session=None):
         headers = {"Accept-Encoding": "identity", "Content-Type": "application/json"}
         if token is None:
             token = self.admin if path.startswith("/v0/management/") else self.user
         if token:
             headers["Authorization"] = "Bearer " + token
+        if session:
+            headers["X-Session-Id"] = session
         if path == CLAUDE:
             headers["anthropic-version"] = "2023-06-01"
+            if token:
+                del headers["Authorization"]
+                headers["x-api-key"] = token
         conn = http.client.HTTPConnection(HOST, self.port, timeout=timeout)
         try:
             conn.request(
@@ -334,17 +458,27 @@ class Lab:
     @contextlib.contextmanager
     def start(self, tag, provider, library, read_only=False):
         r = self.root / tag
-        r.mkdir(mode=0o700)
+        if library is None:
+            RELAY["create"](r, 2, model="ep-synthetic", key=self.fixture.ark_key)
+        elif not self.key_plugin:
+            RELAY["create"](r, 2)
+            self.admin = (r / "admin.key").read_text().strip()
+            for f in self.auths.glob("*.json"):
+                shutil.copyfile(f, r / "auths" / f.name)
+        else:
+            r.mkdir(mode=0o700)
         plugins = r / "plugins"
-        plugins.mkdir(mode=0o700)
-        shutil.copyfile(library, plugins / (provider + ".so"))
+        plugins.mkdir(mode=0o700, exist_ok=True)
+        extension = ".dylib" if sys.platform == "darwin" else ".so"
+        if library is not None:
+            shutil.copyfile(library, plugins / (provider + extension))
         pc = {provider: {"enabled": True, "max_concurrency": 1}}
         if provider == NEW:
             pc[provider].update(
                 {"state_dir": str(self.settings), "read_only": read_only}
             )
         if self.key_plugin:
-            shutil.copyfile(self.key_plugin, plugins / "key-model-access.so")
+            shutil.copyfile(self.key_plugin, plugins / ("key-model-access" + extension))
             scope = digest("cli-proxy-api:caller-scope:v1\0" + self.limited)
             pc["key-model-access"] = {
                 "enabled": True,
@@ -362,6 +496,8 @@ class Lab:
         }
         proxy = ""
         if self.fixture:
+            if sys.platform == "darwin":
+                env["GODEBUG"] = "x509usefallbackroots=1"
             proxy = "http://127.0.0.1:" + str(self.fixture.server_port)
             env.update(
                 {
@@ -409,8 +545,28 @@ class Lab:
             },
         }
         conf = r / "config.yaml"
-        conf.write_text(yaml.safe_dump(cfg))
+        if not self.key_plugin:
+            cfg = json.loads(conf.read_text())
+            cfg["server"]["port"] = self.port
+            cfg["requests"]["proxy-url"] = proxy
+            self.user, self.second = cfg["access"]["api-keys"]
+            self.fixture.client_keys = [self.user, self.second]
+            for n, k in enumerate(self.fixture.client_keys, 1):
+                f = r / f"client-{n}.key"
+                assert f.read_text().strip() == k and (f.stat().st_mode & 0o777) == 0o600
+            assert self.user != self.second and (conf.stat().st_mode & 0o777) == 0o600
+        conf.write_text(json.dumps(cfg, indent=2))
         conf.chmod(0o600)
+        self.launch = (r, conf, env, provider)
+        with self.restart():
+            yield
+
+    @contextlib.contextmanager
+    def restart(self):
+        # Keep the exact same synthetic callers, auth directory and state_dir.
+        r, conf, env, provider = self.launch
+        assert self.port != 8317 and HOST == "127.0.0.1" and r.parent == self.root
+        self.expected_exit = 0
         process = subprocess.Popen(
             [str(self.exe), "--config", str(conf), "--local-model", "--no-browser"],
             cwd=r,
@@ -435,20 +591,24 @@ class Lab:
             else:
                 raise RuntimeError("startup timeout")
             # Only send the lab's own short-lived keys to our own socket.
-            fds = {
-                os.readlink(f)
-                for f in (Path("/proc") / str(process.pid) / "fd").iterdir()
-                if f.is_symlink()
-            }
-            matches = [
-                line.split()
-                for line in Path("/proc/net/tcp").read_text().splitlines()[1:]
-                if line.split()[1] == "0100007F:%04X" % self.port
-                and line.split()[3] == "0A"
-            ]
-            assert len(matches) == 1 and "socket:[" + matches[0][9] + "]" in fds, (
-                "unexpected listener"
-            )
+            if sys.platform == "darwin":
+                listing = subprocess.check_output([
+                    "/usr/sbin/lsof", "-nP", "-a", "-p", str(process.pid), "-iTCP", "-sTCP:LISTEN", "-Fn"
+                ], text=True)
+                assert [s for s in listing.splitlines() if s.startswith("n")] == [f"n{HOST}:{self.port}"]
+            else:
+                fds = {
+                    os.readlink(f)
+                    for f in (Path("/proc") / str(process.pid) / "fd").iterdir()
+                    if f.is_symlink()
+                }
+                matches = [
+                    line.split()
+                    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]
+                    if line.split()[1] == "0100007F:%04X" % self.port
+                    and line.split()[3] == "0A"
+                ]
+                assert len(matches) == 1 and "socket:[" + matches[0][9] + "]" in fds, "unexpected listener"
             if self.fixture:
                 until = time.monotonic() + 8
                 while not self.models():
@@ -475,29 +635,39 @@ class Lab:
                 process.kill()
                 process.wait()
                 raise RuntimeError("host shutdown timeout")
-            if process.returncode != 0:
+            if process.returncode != self.expected_exit:
                 raise RuntimeError("host exit status " + str(process.returncode))
 
 
 def check_protocols(lab, stub):
-    msg = {"model": MODEL, "messages": [{"role": "user", "content": "SYNTHETIC"}]}
+    work_posts = len(stub.histories)
+    msg = {"model": API_MODEL, "messages": [{"role": "user", "content": "SYNTHETIC"}]}
     for path, req, marker in [
-        (CHAT, msg, b'"chat.completion"'),
-        (RESPONSE, {"model": MODEL, "input": "SYNTHETIC"}, b'"response"'),
+        (
+            CHAT,
+            {**msg, "messages": [{"role": "user", "content": "SYNTHETIC_LOW"}], "reasoning_effort": "low"},
+            b'"chat.completion"',
+        ),
+        (
+            RESPONSE,
+            {"model": API_MODEL, "input": "SYNTHETIC_LOW", "reasoning": {"effort": "low"}},
+            b'"response"',
+        ),
         (CLAUDE, {**msg, "max_tokens": 60}, b'"message"'),
     ]:
         for stream in (False, True):
-            n = len(stub.histories)
+            n = stub.ark_posts
             code, raw = lab.call(path, {**req, "stream": stream})
             emit(
                 "protocol",
                 path=path,
                 stream=stream,
                 status=code,
-                single_attempt=len(stub.histories) - n,
+                single_attempt=stub.ark_posts - n,
             )
-            assert code == 200 and len(stub.histories) == n + 1
-            assert len(stub.deletes) == n + 1
+            assert code == 200 and stub.ark_posts == n + 1
+            assert not stub.unknown and len(stub.histories) == work_posts
+            assert stub.ark_key.encode() not in raw
             if stream:
                 end = {
                     CHAT: b"data: [DONE]",
@@ -527,35 +697,73 @@ def check_protocols(lab, stub):
         "tools": [tool],
         "tool_choice": "required",
     }
-    first = lab.api(CHAT, req)["choices"][0]["message"]
-    call = first["tool_calls"][0]
-    assert json.loads(call["function"]["arguments"]) == {"n": 17}
-    second = lab.api(
-        CHAT,
-        {
-            "model": MODEL,
-            "tools": [tool],
-            "messages": req["messages"]
-            + [
-                first,
-                {"role": "tool", "tool_call_id": call["id"], "content": "ANSWER_17"},
-            ],
-        },
-    )
-    assert second["choices"][0]["message"]["content"] == "ROUNDTRIP_OK"
-    code, raw = lab.call(CHAT, {**req, "stream": True})
-    assert code == 200 and b"read_number" in raw and b"data: [DONE]" in raw
-    assert stub.deletes == [
-        {"cmd": 4171, "conversation_type": 3, "conversation_id_list": [str(38000000000000001 + i)]}
-        for i in range(len(stub.histories))
-    ]
-    cleaned = len(stub.deletes)
-    code, raw = lab.call(
-        CHAT, {**req, "messages": [{"role": "user", "content": "BAD_ARGS"}]}
-    )
-    assert code >= 400 and b'"tool_calls":[' not in raw
-    assert len(stub.deletes) == cleaned
-    emit("tools", paired=True, stream=True, invalid_rejected=True)
+    before = stub.ark_posts
+    code, raw = lab.call(CHAT, dict(req, tool_choice="none"))
+    assert code == 200 and b"SYNTHETIC_OK" in raw and stub.ark_posts == before+1
+    assert not stub.unknown and len(stub.histories) == work_posts
+    emit("tools", explicit_none=True)
+
+
+def check_conversations(lab, stub):
+    before = len(stub.histories)
+    history = []
+    for i, text in enumerate(("FIRST", "NEXT", "LAST")):
+        history.append(dict(role="user", content=text))
+        req = dict(model=MODEL, messages=history, stream=(i == 1))
+        if i == 0:
+            req["store"] = True
+        if i == 1 and not lab.key_plugin:
+            assert lab.call(CHAT, dict(req,stream=False), lab.second, session="synthetic-session")[0] == 409
+        code, raw = lab.call(CHAT, req, session="synthetic-session")
+        assert code == 200 and stub.native == i+1
+        if i == 1:
+            assert b"data: [DONE]" in raw and b"THETIC_OK" in raw
+        else:
+            assert json.loads(raw)["choices"][0]["message"]["content"] == "SYNTHETIC_OK"
+        history.append(dict(role="assistant",content="SYNTHETIC_OK"))
+    fork = [history[0], dict(role="assistant",content="EDITED"), dict(role="user",content="FORK")]
+    code, raw = lab.call(CHAT, dict(model=MODEL,messages=fork), session="synthetic-session")
+    assert code == 409 and stub.native == 3
+    assert lab.call(CHAT,dict(model=MODEL,messages=fork,response_format={"type":"json_schema"}))[0] == 400
+    assert not stub.unknown and len(stub.histories)==before+3
+    emit("native conversation", created=1, continued=2, fork_rejected=True, unsupported_schema_rejected=True)
+
+
+def check_direct(lab, stub):
+    before = stub.ark_posts
+    fn = dict(name='read_number', parameters={'type':'object','properties':{'n':{'type':'integer'}},'required':['n']})
+    other = dict(name='read_other', parameters={'type':'object','properties':{}})
+    tool = dict(type='function', function=dict(fn, strict=True))
+    user = dict(role='user', content='READ_NUMBER')
+    system = dict(role='system', content='KEEP_CONTEXT')
+    tools = [dict(type='function', function=dict(other, name='aux_%d'%i)) for i in range(131)] + [tool]
+    req = dict(model=API_MODEL, tools=tools, messages=[system,user], tool_choice='required', parallel_tool_calls=False)
+    assert lab.call(CHAT,req,lab.limited)[0] == (403 if lab.key_plugin else 401)
+    assert before == stub.ark_posts
+    first = lab.api(CHAT,req)['choices'][0]
+    call, = first['message']['tool_calls']
+    assert call['id'].startswith('call_fixture_') and first['finish_reason']=='tool_calls'
+    assert call['function']['name']=='read_number' and json.loads(call['function']['arguments'])=={'n':17}
+    result = dict(role='tool',tool_call_id=call['id'],content='ANSWER_17')
+    turns = [system,user,first['message'],result]
+    assert lab.api(CHAT,dict(req,messages=turns,tool_choice='auto'))['choices'][0]['message']['content']=='RESUMED_OK'
+    code,raw = lab.call(CHAT,dict(req,stream=True))
+    assert code==200 and b'"tool_calls"' in raw and b'read_number' in raw and b'data: [DONE]' in raw
+    req = dict(model=API_MODEL,tools=[dict(type='function',**item) for item in (other,fn)],input=[user])
+    b, = [x for x in lab.api(RESPONSE,req)['output'] if x['type']=='function_call']
+    assert b['call_id'].startswith('call_fixture_')
+    answer = dict(type='function_call_output',call_id=b['call_id'],output='ANSWER_17')
+    code,raw = lab.call(RESPONSE,dict(req,input=[user,b,answer],stream=True))
+    assert code==200 and b'response.completed' in raw and b'RESUMED_OK' in raw
+    req = dict(model=API_MODEL,tools=[dict(name=item['name'],input_schema=item['parameters']) for item in (other,fn)],messages=[user],max_tokens=128)
+    c, = [x for x in lab.api(CLAUDE,req)['content'] if x['type']=='tool_use']
+    assert c['id'].startswith('call_fixture_')
+    answer = dict(type='tool_result',tool_use_id=c['id'],content='ANSWER_17')
+    turns = [user,dict(role='assistant',content=[c]),dict(role='user',content=[answer])]
+    code,raw = lab.call(CLAUDE,dict(req,messages=turns,stream=True))
+    assert code==200 and b'message_stop' in raw and b'RESUMED_OK' in raw
+    assert stub.ark_posts==before+7 and not stub.unknown
+    emit('direct',upstream='loopback',pairs=3,dynamic_tools=132,real_tool_support='unverified')
 
 
 def run(exe, library, key_plugin, old):
@@ -616,9 +824,11 @@ def run(exe, library, key_plugin, old):
             usage = lab.api(BASE + "snapshot")["accounts"][0]["usage"]
             assert usage["quota"]["summary"][0]["value"] == 2048
             assert usage["monthly"] == {"used": 2048, "total": 4096}
+            assert usage["activity"]["status"] == "available" and not stub.checkins
             assert lab.api(BASE + "import", {"records": [a]})["skipped"] == 1
             emit("auth and quota", management=True, restricted=True, duplicate=True)
-            check_protocols(lab, stub)
+            check_rejections(lab, stub)
+            check_conversations(lab, stub)
             for _ in range(2):
                 assert (
                     lab.api(BASE + "checkin", {**ids, "confirm": True})[ref]
@@ -666,14 +876,13 @@ def run(exe, library, key_plugin, old):
                 and stub.checkins == 1
             )
             n = len(stub.histories)
-            cleaned = len(stub.deletes)
             code, raw = lab.call(
                 CHAT,
                 {
                     "model": MODEL,
                     "messages": [{"role": "user", "content": "TRUNCATED"}],
-                    "stream": True,
-                },
+                    "stream": True, "store": True,
+                }, session="disconnect",
             )
             emit(
                 "disconnect",
@@ -683,7 +892,7 @@ def run(exe, library, key_plugin, old):
             )
             assert (
                 len(stub.histories) == n + 1
-                and len(stub.deletes) == cleaned
+                and not stub.unknown
                 and b"data: [DONE]" not in raw
                 and b'"finish_reason":"stop"' not in raw
             )
@@ -714,5 +923,132 @@ def run(exe, library, key_plugin, old):
         )
 
 
+def check_rejections(lab, stub):
+    start = len(stub.histories)
+    for action in ('native', 'preview', 'discover', 'connector'):
+        assert lab.call(BASE + action, {})[0] == 404
+    u = dict(role="user",content="NEVER_SEND")
+    chat = dict(model=MODEL, messages=[u])
+    for path, req in [
+        (CHAT, chat), (CHAT, dict(chat,store=False)),
+        (CHAT, dict(chat,store=True,messages=[dict(role="system",content="x"),u])),
+        (CHAT, dict(chat,store=True,tools=[dict(type="function",function=dict(name="color"))])),
+        (CLAUDE, dict(chat,system="rule",max_tokens=64)),
+        (RESPONSE,dict(model=MODEL,input="NEVER_SEND",instructions="rule",store=True)),
+    ]:
+        for stream in (False,True):
+            code,raw=lab.call(path,dict(req,stream=stream),session="synthetic-session")
+            assert code == 400 and b"NEVER_SEND" not in raw, (path,code,stream)
+    assert lab.call(CHAT,dict(chat,store=True))[0] == 400
+    assert len(stub.histories) == start and not stub.unknown
+    emit("rejected before generation", count=13)
+
+
+def check_restart(lab, stub, library):
+    before = len(stub.histories)
+    stub.native = 0
+    session = "synthetic-session"
+    first = dict(model=MODEL, messages=[dict(role="user", content="FIRST")], store=True)
+    with lab.start("resume", NEW, library):
+        assert lab.call(CHAT, first, session=session)[0] == 200 and stub.native == 1
+    history = first["messages"].copy()
+    for i, text in enumerate(("NEXT", "LAST"), 1):
+        with lab.restart():
+            history.extend([dict(role="assistant", content="SYNTHETIC_OK"), dict(role="user", content=text)])
+            req = dict(model=MODEL, messages=history, stream=i == 1)
+            assert lab.call(CHAT, first, session=session)[0] == 409
+            assert lab.call(CHAT, req, lab.second, session=session)[0] == 409
+            assert lab.call(CHAT, req, session="foreign")[0] == 409
+            changed = [*history[:-2], dict(role="assistant", content="EDITED"), history[-1]]
+            assert lab.call(CHAT, dict(req, messages=changed), session=session)[0] == 409
+            code, raw = lab.call(CHAT, req, session=session)
+            assert code == 200 and stub.native == i + 1
+            if i == 1:
+                assert b"[DONE]" in raw and b"THETIC_OK" in raw
+            else:
+                assert b"SYNTHETIC_OK" in raw
+            if i == 2:
+                pending = dict(model=MODEL, messages=[dict(role="user", content="IN_FLIGHT")], store=True)
+                with contextlib.closing(http.client.HTTPConnection(HOST, lab.port, timeout=10)) as conn:
+                    conn.request("POST", CHAT, json.dumps(pending), {"Authorization": "Bearer "+lab.user,
+                                 "Content-Type": "application/json", "X-Session-Id": "interrupted"})
+                    assert stub.in_flight.wait(5) and lab.process.poll() is None
+                    lab.expected_exit = -signal.SIGKILL
+                    lab.process.kill()
+                    lab.process.wait(timeout=5)
+                    stub.interrupted.set()
+    with lab.restart():
+        assert lab.call(CHAT, pending, session="interrupted")[0] == 409
+        assert len(stub.histories) == before+4 and stub.native == 3
+        assert not stub.unknown and not stub.checkins and not stub.ark_posts
+    emit("restart", created=1, continued=2, crash_replay_blocked=True, rejected_forks=8)
+
+
+def smoke(exe, library):
+    with tempfile.TemporaryDirectory(prefix="dw-relay-") as tmp, fixture(Path(tmp)) as stub:
+        root = Path(tmp)
+        assert root.resolve().parent == Path(tempfile.gettempdir()).resolve() and root.name.startswith("dw-relay-")
+        lab = Lab(root, exe, fixture_server=stub)
+        auth = lab.auths / (NEW + "-fixture.json")
+        auth.write_text(json.dumps(sample()))
+        auth.chmod(0o600)
+
+        def example(tag, *args, text=""):
+            script = Path(__file__).resolve().parents[1] / "scripts/client.py"
+            result = subprocess.run([sys.executable, "-I", script, root / tag / "client-2.key",
+                                     "--port", str(lab.port), *args], input=text.encode(),
+                                    capture_output=True, timeout=20, check=True)
+            assert lab.second.encode() not in result.stdout + result.stderr
+            return result.stdout
+
+        with lab.start("candidate",NEW,library):
+            assert (MODEL, NEW) in lab.models() and lab.call("/v1/models",token="")[0]==401
+            assert lab.call(BASE+"snapshot", token=lab.user)[0] in (401,403)
+            assert lab.call(PANEL, token="")[0] == 200
+            snapshot = lab.api(BASE+"snapshot")
+            assert len(snapshot["accounts"]) == 1 and "sessionid" not in str(snapshot)
+            assert (root / "candidate/config.yaml").stat().st_mode & 0o777 == 0o600
+            assert b"doubao-auto doubaowork" in example("candidate") and not stub.histories
+            check_rejections(lab,stub)
+            check_conversations(lab,stub)
+            code, raw=lab.call(CHAT,dict(model=MODEL,messages=[dict(role="user",content="TRUNCATED")],store=True,stream=True),session="cut")
+            assert b"[DONE]" not in raw and b'"finish_reason":"stop"' not in raw and len(stub.histories)==4
+            assert stub.ark_posts == 0 and not stub.checkins and not stub.unknown
+            emit("Work", accounts=1,clients=2,partial_success=False,posts=len(stub.histories))
+        with lab.restart():
+            assert lab.call(CHAT,dict(model=MODEL,messages=[dict(role="user",content="TRUNCATED")],store=True),session="cut")[0] == 409
+            assert len(stub.histories) == 4
+        check_restart(lab, stub, library)
+        stub.native = 0
+        with lab.start("example",NEW,library):
+            output = example("example", "--create-work-chat", MODEL, text="FIRST\nNEXT\nLAST\n\n")
+            assert output.count(b"SYNTHETIC_OK") == 3 and stub.native == 3 and not stub.ark_posts
+            emit("example client", turns=3, upstream="loopback")
+        with lab.start("ark", "ark-doubao", None):
+            assert [m[0] for m in lab.models()] == [API_MODEL]
+            assert lab.call("/v1/models",token="")[0] == 401
+            assert lab.models(lab.second) == lab.models()
+            assert b"SYNTHETIC_OK" in example("ark", "--ark-chat", text="SYNTHETIC\n\n")
+            check_protocols(lab,stub)
+            check_direct(lab,stub)
+            turns = [dict(role="system", content="KEEP_CONTEXT"),
+                     dict(role="user", content="earlier"),
+                     dict(role="assistant", content="previous reply"),
+                     dict(role="user", content="  literal {x}\n第二行 ")]
+            response = lab.api(CHAT,dict(model=API_MODEL,messages=turns),lab.second)
+            assert response["choices"][0]["message"]["content"] == "SYNTHETIC_OK"
+        assert not stub.unknown and not stub.checkins and len(stub.histories)==11 and stub.ark_posts==16
+        for status in (401,429):
+            with lab.start("rejected-%d" % status, "ark-doubao", None):
+                before = stub.ark_posts
+                code, raw = lab.call(CHAT, dict(model=API_MODEL, messages=[dict(role="user",content=f"FAIL_{status}")]))
+                assert code == status and stub.ark_posts == before+1 and stub.ark_key.encode() not in raw, (status,code)
+                emit("upstream rejected", status=status, attempts=stub.ark_posts-before)
+        assert not list(root.rglob("error-*.log"))
+        emit("PASS", upstream=0,work_posts=len(stub.histories),ark_posts=stub.ark_posts,real_credentials=0)
+
+
 if __name__ == "__main__":
-    run(*(Path(p).resolve(strict=True) for p in sys.argv[1:]))
+    if not __debug__:
+        sys.exit("Assertions required")
+    (smoke if len(sys.argv)==3 else run)(*(Path(p).resolve(strict=True) for p in sys.argv[1:]))

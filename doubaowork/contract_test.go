@@ -73,12 +73,14 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := getConfig()
-	if cfg.MaxConcurrency != 1 || cfg.ClientVersion != defaultClientVersion || cfg.PublicBaseURL != "" || len(cfg.ExcludeModels) != 0 {
+	if cfg.MaxConcurrency != 1 || cfg.MaxPromptKiB != 224 || cfg.ClientVersion != defaultClientVersion || cfg.PublicBaseURL != "" || len(cfg.ExcludeModels) != 0 {
 		t.Fatalf("defaults = %#v", cfg)
 	}
 	for _, bad := range []string{
 		"max_concurrency: 0",
 		"max_concurrency: 11",
+		"max_prompt_kib: 0",
+		"max_prompt_kib: 2049",
 		"client_version: 'bad version'",
 		"public_base_url: ftp://example.com",
 		"public_base_url: https://example.com/?a=1",

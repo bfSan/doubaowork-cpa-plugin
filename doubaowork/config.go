@@ -3,15 +3,22 @@ package main
 import (
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
 	"gopkg.in/yaml.v3"
 )
 
+const defaultPromptKiB = 224
+
 type config struct {
-	StateDir string `yaml:"state_dir"`
-	ReadOnly bool   `yaml:"read_only"`
+	StateDir             string `yaml:"state_dir"`
+	ReadOnly             bool   `yaml:"read_only"`
+	PersistConversations bool   `yaml:"persist_conversations"`
+	// UTF-8 size of the serialized history and tools, not the model's token window.
+	MaxPromptKiB int `yaml:"max_prompt_kib"`
 	// MaxConcurrency bounds simultaneous chat requests per credential.
 	// Doubao Work triggers risk controls on parallel conversations per account,
 	// so the default is 1.
@@ -33,6 +40,7 @@ var currentConfig = defaults()
 func defaults() config {
 	return config{
 		MaxConcurrency: 1,
+		MaxPromptKiB:   defaultPromptKiB,
 		ClientVersion:  defaultClientVersion,
 	}
 }
@@ -57,6 +65,9 @@ func configure(raw []byte) error {
 	if c.MaxConcurrency < 1 || c.MaxConcurrency > 10 {
 		return fmt.Errorf("invalid doubaowork plugin configuration: max_concurrency must be 1-10")
 	}
+	if c.MaxPromptKiB < 1 || c.MaxPromptKiB > 2048 {
+		return fmt.Errorf("invalid doubaowork plugin configuration: max_prompt_kib must be 1-2048")
+	}
 	c.ClientVersion = strings.TrimSpace(c.ClientVersion)
 	if c.ClientVersion == "" || len(c.ClientVersion) > 32 || strings.ContainsAny(c.ClientVersion, "\r\n\t ") {
 		return fmt.Errorf("invalid doubaowork plugin configuration: client_version must be a short version string")
@@ -76,9 +87,47 @@ func configure(raw []byte) error {
 		}
 		c.ExcludeModels = cleaned
 	}
+	conversations.Lock()
+	defer conversations.Unlock()
+	old := getConfig()
+	reset := old.StateDir != c.StateDir || old.ReadOnly != c.ReadOnly || old.PersistConversations != c.PersistConversations
+	v, slots := conversations.vault, conversations.slots
+	if reset || c.PersistConversations && !c.ReadOnly && v == nil {
+		v, slots = nil, make(map[[32]byte]*conversationSlot)
+		if c.PersistConversations && !c.ReadOnly {
+			var err error
+			v, err = openVault(c.StateDir, slots)
+			if err != nil {
+				return err
+			}
+		}
+	} else if v != nil && !v.intact() {
+		return errVault
+	}
+	if !c.ReadOnly && !c.PersistConversations {
+		dir := c.StateDir
+		if dir == "" {
+			dir = ".doubaowork-state"
+		}
+		for _, name := range []string{vaultName, vaultMarker} {
+			if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+				return fmt.Errorf("refusing memory-only Work chat in a persistent state directory")
+			}
+		}
+	}
 	if err := loadJournal(c.StateDir); err != nil {
+		if v != conversations.vault {
+			v.close()
+		}
 		return err
 	}
+	if v != conversations.vault {
+		conversations.vault.close()
+	}
+	if reset {
+		conversations.epoch++
+	}
+	conversations.vault, conversations.slots = v, slots
 	configMu.Lock()
 	currentConfig = c
 	configMu.Unlock()

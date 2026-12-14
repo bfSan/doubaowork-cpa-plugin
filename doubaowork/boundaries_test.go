@@ -125,12 +125,16 @@ func TestAttachmentProtocolSynthetic(t *testing.T) {
 		}
 		return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(resp)}, nil
 	})
-	plan, err := prepareRequest(pluginapi.ExecutorRequest{StorageJSON: raw, Model: "doubao-auto", Payload: payload}, sender)
-	if err != nil || n != 5 {
+	_, err := prepareRequest(pluginapi.ExecutorRequest{StorageJSON: raw, Model: "doubao-auto", Payload: payload}, sender)
+	if statusOf(err) != 400 || n != 0 {
+		t.Fatal("text route started an attachment upload")
+	}
+	images, err := prepareImages(payload, c, sender)
+	if err != nil || n != 5 || len(images) != 1 {
 		t.Fatalf("upload steps=%d, err=%v", n, err)
 	}
-	req, err := plan.httpRequest()
-	if err != nil || !strings.Contains(string(req.Body), `"block_type":10052`) || !strings.Contains(string(req.Body), `"uri":"abc/test"`) || strings.Contains(string(req.Body), "base64,") {
-		t.Fatal("invalid image payload")
+	att, _ := json.Marshal(images[0].Attachment())
+	if !strings.Contains(string(att), `"uri":"abc/test"`) || strings.Contains(string(att), "base64,") {
+		t.Fatal("invalid attachment")
 	}
 }

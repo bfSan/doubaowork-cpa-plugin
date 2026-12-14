@@ -15,7 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-// Private journal: never store credentials, user names, device ids or prompts.
+// Private journal: never copy credentials, upstream names, device ids or prompts.
 // The directory belongs to one CPA installation and is not watched for auth files.
 type preferences struct {
 	Auto   bool     `json:"auto"`
@@ -28,9 +28,20 @@ type checkinRecord struct {
 	Result string `json:"result"`
 }
 type journal struct {
-	Settings preferences              `json:"settings"`
-	Checkins map[string]checkinRecord `json:"checkins"`
-	Paused   map[string]bool          `json:"paused"`
+	Settings preferences                  `json:"settings"`
+	Checkins map[string]checkinRecord     `json:"checkins"`
+	Paused   map[string]bool              `json:"paused"`
+	Aliases  map[string]string            `json:"aliases"`
+	Efforts  map[string]map[string]string `json:"efforts"`
+}
+
+// The live catalog can change independently of stored preferences.
+func (j journal) effort(key string, m doubaoModel) string {
+	level := j.Efforts[key][m.ID]
+	if m.Levels[level] == 0 {
+		return ""
+	}
+	return level
 }
 
 var policyStore struct {
@@ -91,6 +102,12 @@ func loadJournal(dir string) error {
 	}
 	if j.Paused == nil {
 		j.Paused = make(map[string]bool)
+	}
+	if j.Aliases == nil {
+		j.Aliases = make(map[string]string)
+	}
+	if j.Efforts == nil {
+		j.Efforts = make(map[string]map[string]string)
 	}
 	policyStore.dir = dir
 	policyStore.data = j
@@ -176,6 +193,7 @@ func applyModelOrder(models []doubaoModel, hide bool) []doubaoModel {
 }
 
 type accountObservation struct {
+	Activity activityView                  `json:"activity"`
 	Balance  *float64                      `json:"balance,omitempty"`
 	Monthly  *monthlyUsage                 `json:"monthly,omitempty"`
 	Quota    *pluginapi.QuotaFetchResponse `json:"quota,omitempty"`
@@ -200,6 +218,7 @@ func observation(uid string) accountObservation {
 	o.Paused = o.Paused || policySnapshot().Paused[key]
 	return o
 }
+
 func observeError(uid string, status int) {
 	key := accountKey(uid)
 	accountsRuntime.Lock()
@@ -256,7 +275,10 @@ func observeBalance(uid string, q pluginapi.QuotaFetchResponse, summary doubaoQu
 }
 
 // A challenge must not trigger automatic probes or a different account.
-func restoredLogin(uid string) {
+func restoredLogin(uid string) error {
+	if err := forgetConversations(accountKey(uid)); err != nil {
+		return err
+	}
 	accountsRuntime.Lock()
 	key := accountKey(uid)
 	o := accountsRuntime.byKey[key]
@@ -268,6 +290,7 @@ func restoredLogin(uid string) {
 	modelCacheMu.Lock()
 	delete(modelCache, uid)
 	modelCacheMu.Unlock()
+	return nil
 }
 func guardSession(c credential) error {
 	o := observation(c.UID)

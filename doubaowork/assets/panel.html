@@ -251,6 +251,7 @@
         accent-color: var(--brand);
       }
       input[type="search"],
+      input[type="text"],
       input[type="password"] {
         flex: 1 1 145px;
       }
@@ -262,8 +263,23 @@
         max-width: 520px;
         margin: 9vh auto;
       }
-      #connection p {
-        margin: 5px 0 16px;
+      #connection h2 {
+        margin-bottom: 14px;
+      }
+      #info form {
+        margin-block: 14px 0;
+      }
+      .rename {
+        padding: 4px;
+        color: var(--sub);
+      }
+      .model select {
+        padding: 2px 4px;
+        min-height: 26px;
+        color: var(--accent);
+      }
+      .model select.custom {
+        border-color: var(--accent);
       }
       #feedback {
         position: fixed;
@@ -471,6 +487,7 @@
       #activity {
         padding-block: 11px;
       }
+      #info .stack :is(select, input) { width: 100%; min-width: 0; }
       .toggle {
         text-align: left;
         padding: 0;
@@ -519,6 +536,16 @@
       }
       #models p {
         margin: 4px 0 9px;
+      }
+      #models .push,
+      .identity .row {
+        min-width: 0;
+        max-width: 100%;
+      }
+      #catalog {
+        max-width: min(100%, 220px);
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .model {
         display: grid;
@@ -614,12 +641,6 @@
       .params button {
         padding: 3px 7px;
       }
-      .end {
-        font-size: 11.5px;
-        text-align: center;
-        padding-top: 14px;
-        color: var(--sub);
-      }
       @media (max-width: 950px) {
         #overview.solo {
           grid-template-columns: minmax(276px, 0.94fr) minmax(0, 1.66fr);
@@ -639,7 +660,7 @@
         }
         .model {
           grid-template-columns:
-            35px minmax(0, 2.5fr) minmax(55px, 0.65fr) minmax(58px, 0.75fr) minmax(55px, 0.68fr)
+            35px minmax(0, 2.5fr) minmax(55px, 0.65fr) minmax(82px, 0.75fr) minmax(55px, 0.68fr)
             68px;
           gap: 7px;
           padding-inline: 7px;
@@ -757,7 +778,7 @@
           margin-top: 6px;
         }
         .model {
-          grid-template-columns: 25px minmax(0, 1fr) minmax(0, 1.28fr) minmax(0, 1fr) auto;
+          grid-template-columns: 25px minmax(0, 1fr) minmax(82px, 1.28fr) minmax(0, 1fr) auto;
           padding: 9px 7px;
           gap: 5px 6px;
         }
@@ -816,7 +837,7 @@
         </div>
         <div class="row push" id="session" hidden>
           <div class="row" id="manage"></div>
-          <button type="button" class="ghost" id="sync" title="只读取 CPA 快照，不查询上游">同步面板</button>
+          <button type="button" class="ghost" id="sync" title="同步 CPA 数据">同步面板</button>
           <button type="button" class="ghost" id="logout">断开</button>
         </div>
       </header>
@@ -826,7 +847,6 @@
       </div>
       <form id="connection" class="box">
         <h2>连接 CPA 管理接口</h2>
-        <p class="sub">密钥只在本页使用，断开或刷新后清除。连接时仅读取账号和用量快照。</p>
         <div class="row">
           <input
             aria-label="CPA 管理密钥"
@@ -845,8 +865,8 @@
           <input
             type="search"
             id="search"
-            placeholder="搜索账号短标识或套餐"
-            aria-label="搜索账号短标识或套餐"
+            placeholder="搜索名称、短标识或套餐"
+            aria-label="搜索名称、短标识或套餐"
           />
           <button type="button" class="pill" id="sort">剩余额度：原始顺序</button>
         </div>
@@ -880,7 +900,13 @@
         cooldown: "临时冷却",
         checked: "已签到",
         already: "已领取",
-        no_campaign: "无可用活动",
+        available: "今日可签到",
+        no_campaign: "当前暂无可签到活动",
+        activity_unknown: "暂未识别到活动，请重新检查",
+        reward_failed: "已签到，奖励发放失败",
+        client_required: "该登录方式不支持签到",
+        captcha_required: "需人工验证",
+        rate_limited: "请稍后重试",
         unverified: "未验证，请回查",
         persistence_error: "保存失败",
         catalog_unavailable: "目录刷新失败",
@@ -899,6 +925,7 @@
         epoch = 0;
       const expanded = new Set();
       const paths = {
+        edit: "m15 5 4 4M4 20l4-1L21 6a1 1 0 0 0 0-1l-2-2a1 1 0 0 0-1 0L5 16z",
         sync: "M20 10a8 8 0 1 0-2 8 M20 4v6h-6",
         qr: "M3 3h6v6H3z M15 3h6v6h-6z M3 15h6v6H3z M15 15h2v2h-2z M21 15v2 M15 21h2 M21 21h.1",
         upload: "M12 15V3m-5 5 5-5 5 5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5",
@@ -950,12 +977,12 @@
       const plan = (a) => a.usage.quota?.subscription?.plan || "";
       const balance = (a) =>
         a.usage.quota_stale || !Number.isFinite(a.usage.balance) ? null : a.usage.balance;
-      const checked = (a) =>
-        a.checkin.date === data.today && ["already", "checked"].includes(a.checkin.result);
+      const locked = (a) => a.checkin.date >= data.today && a.checkin.result !== "no_campaign";
+      const activityStatus = (a) => locked(a) ? a.checkin.result : a.usage.activity?.status;
+      const checked = (a) => ["already", "checked"].includes(activityStatus(a));
       const canRefresh = (a) =>
-        !a.disabled && !["reauth_required", "verification_required", "cooldown"].includes(a.state);
-      const canClaim = (a) =>
-        !a.disabled && ["ready", "quota_exhausted"].includes(a.state) && a.checkin.date !== data.today;
+        !a.disabled && ["ready", "quota_exhausted"].includes(a.state);
+      const canClaim = (a) => canRefresh(a) && !locked(a) && activityStatus(a) === "available";
       const groups = {
         全部: () => true,
         已加载: (a) => a.state === "ready",
@@ -996,27 +1023,34 @@
           redirect: "error",
         });
         if (!r.ok) {
-          if (r.status === 401 || r.status === 403) throw Error("管理鉴权失败或实例为只读，请检查管理密钥。");
+          if (r.status === 401 || r.status === 403) throw Error("请检查管理密钥和读写权限。");
+          if (r.status === 409 && action === "effort") throw Error("请先刷新模型目录。");
+          if (r.status === 400 && action === "effort") throw Error("该模型不支持此档位，请刷新目录。");
+          if (r.status === 400 && action === "rename") throw Error("名称含有无效字符或超过 32 个字。");
           if (r.status === 422 && action === "import")
             throw Error("导入未全部完成，请同步面板后检查文件格式。");
-          throw Error("管理接口错误 " + r.status + "，请检查配置后同步面板。");
+          throw Error("管理接口错误 " + r.status);
         }
         return r.json();
       }
       async function run(action, body, source = data ? get("sync") : get("connect")) {
         if (pending) return signal("上一项操作尚未完成，请稍后再试。");
-        if (body?.ids?.length > 40) return signal("每次最多操作 40 个账号，请逐个操作。", true);
+        const query = action === "usage" || action === "activity";
+        if (!query && body?.ids?.length > 40) return signal("每次最多操作 40 个账号，请逐个操作。", true);
         pending = true;
         const stamp = epoch,
           view = get("view");
         source.setAttribute("aria-busy", "true");
         get("connect").disabled = get("sync").disabled = true;
         const busy = {
-          usage: "正在查询额度…",
+          usage: "正在更新额度和签到状态…",
+          activity: "正在检查可签到活动…",
           catalog: "正在刷新目录…",
           settings: "正在保存设置…",
           checkin: "正在签到…",
           status: "正在更新状态…",
+          rename: "正在保存名称…",
+          effort: "正在保存思考强度…",
           import: "正在导入…",
         };
         signal(busy[action] || "正在读取快照…");
@@ -1024,18 +1058,32 @@
           failed = false;
         try {
           if (action) {
-            const r = await api(action, body);
+            let r;
+            if (query) {
+              r = {};
+              for (let i = 0; i < body.ids.length; i += 40) {
+                Object.assign(r, await api(action, {ids: body.ids.slice(i, i + 40)}));
+                if (stamp !== epoch) return;
+              }
+            } else r = await api(action, body);
             if (stamp !== epoch) return;
             if (action === "settings") message = "设置已保存";
+            else if (action === "rename") message = body.alias ? "名称已更新" : "已恢复默认名称";
+            else if (action === "effort") message = body.effort ? "思考强度已更新" : "已跟随模型默认值";
             else if (action === "import") message = `已新增 ${r.added} 个账号，跳过 ${r.skipped} 个`;
             else {
               const results = Object.entries(r);
               const problems = results.filter(
-                ([, s]) => !["ok", "checked", "already", "no_campaign"].includes(s),
+                ([, s]) => !["ok", "available", "checked", "already", "no_campaign"].includes(s),
               );
               failed = problems.length > 0;
               message = (failed ? problems : results)
-                .map(([id, s]) => id.slice(0, 6).toUpperCase() + " · " + (labels[s] || "未确认"))
+                .map(
+                  ([id, s]) =>
+                    (data.accounts.find((a) => a.id === id)?.label || id.slice(0, 6).toUpperCase()) +
+                    " · " +
+                    (labels[s] || "未确认"),
+                )
                 .join("　");
             }
           }
@@ -1049,25 +1097,26 @@
           render();
           if (focus) get(focus)?.focus({ preventScroll: true });
           window.scrollTo(0, y);
-          signal(message || "已同步 CPA 快照，未查询上游", failed);
+          signal(action === "usage" && !failed ? "额度已刷新" : message || "已同步", failed);
           return true;
         } catch (e) {
           if (stamp === epoch)
-            signal(
-              message ? `${message}。面板未更新，请先同步面板核对结果。` : e.message || "连接失败",
-              true,
-            );
+            signal(message ? `${message}。面板未更新，请重新同步。` : e.message || "连接失败", true);
         } finally {
           pending = false;
           source.removeAttribute("aria-busy");
           get("connect").disabled = get("sync").disabled = false;
         }
       }
-      get("connection").onsubmit = (e) => {
+      get("connection").onsubmit = async (e) => {
         e.preventDefault();
+        if (pending || data) return;
         key = get("secret").value.trim();
         get("secret").value = "";
-        run();
+        const stamp = epoch;
+        if (!(await run()) || stamp !== epoch) return;
+        const ids = data.accounts.filter(canRefresh).map((a) => a.id);
+        if (ids.length) await run("usage", { ids });
       };
       get("sync").prepend(icon("sync"));
       get("sync").onclick = () => run();
@@ -1082,7 +1131,7 @@
         return run("settings", { settings: { ...data.settings, ...patch } }, source);
       }
       function claim(ids, source) {
-        if (!pending && ids.length && confirm(`将对 ${ids.length} 个账号发起真实签到，确认继续？`))
+        if (!pending && ids.length && confirm(`确认给 ${ids.length} 个账号签到？`))
           run("checkin", { ids, confirm: true }, source);
       }
       function importControl() {
@@ -1103,7 +1152,7 @@
               records.push(...(Array.isArray(x) ? x : [x]));
             }
             if (!records.length || records.length > 40) throw Error();
-            if (confirm(`向当前 CPA 导入 ${records.length} 条凭证？同账号将跳过。`))
+            if (confirm(`导入 ${records.length} 条凭证？已有账号会跳过。`))
               await run("import", { records }, pick);
           } catch {
             signal("仅支持合计 2 MiB 以内的 1–40 条 Doubao Work JSON 凭证。", true);
@@ -1118,9 +1167,8 @@
           manage = get("manage"),
           multi = data.accounts.length > 1,
           ro = data.read_only;
-        get("version").textContent = ro
-          ? "只读模式 · 不执行签到和会话清理"
-          : `每账号并发 ${data.concurrency} · 额度耗尽自动暂停 · 回复完成后尝试清理本次会话`;
+        get("version").textContent =
+          `${ro ? "只读 · " : ""}每账号并发 ${data.concurrency} · 输入上限 ${data.max_prompt_kib} KiB`;
         get("revision").textContent = `Doubao Work · v${data.version} · 上海时间`;
         bar.hidden = get("refine").hidden = !multi;
         get("overview").className = data.accounts.length === 1 ? "stack solo" : "stack";
@@ -1137,7 +1185,7 @@
         if (multi) {
           const ids = data.accounts.filter(canClaim).map((a) => a.id);
           const sign = btn("全部签到", (b) => claim(ids, b), ro || !ids.length);
-          sign.title = "对所有符合条件的账号签到，不受筛选影响";
+          sign.title = "所有可签到账号（含筛选外）";
           bar.append(refreshButton(), sign, node("small", `上海时间 · ${data.today}`, "push"));
         } else {
           filter = "全部";
@@ -1175,7 +1223,7 @@
           "primary",
           "sync",
         );
-        update.title = "查询全部可刷新账号的上游额度，不受筛选影响";
+        update.title = "所有可刷新账号（含筛选外）";
         return update;
       }
       function schedule() {
@@ -1200,10 +1248,7 @@
           const patch = { auto: auto.checked, hour: Number(hour.value) };
           auto.checked = p.auto;
           hour.value = p.hour;
-          if (
-            !patch.auto ||
-            confirm(`每天上海时间 ${String(patch.hour).padStart(2, "0")}:00 自动为符合条件的账号签到，确认？`)
-          )
+          if (!patch.auto || confirm(`每天上海时间 ${String(patch.hour).padStart(2, "0")}:00 自动签到？`))
             await save(patch, lab);
         };
         return box("row sub", lab, hour, node("span", "上海时间"));
@@ -1217,7 +1262,7 @@
       function renderAccounts() {
         const q = get("search").value.trim().toLowerCase();
         const rows = data.accounts.filter(
-          (a) => groups[filter](a) && `${a.label} ${plan(a)}`.toLowerCase().includes(q),
+          (a) => groups[filter](a) && `${a.label} ${a.id.slice(0, 6)} ${plan(a)}`.toLowerCase().includes(q),
         );
         if (sort)
           rows.sort((a, b) => {
@@ -1289,12 +1334,9 @@
           () =>
             explain(
               "额度统计说明",
-              node("p", "总余额只加总当前筛选中已启用、查询成功的账号。未知或上次刷新失败的余额不计入。"),
-              node(
-                "p",
-                "月度用量只统计同一订阅周期的已用和总额。活动、企业窗口和次数卡单独展示，不累加到余额。",
-              ),
-              node("p", "同步面板仅读取已有快照。刷新额度会查询全部可刷新账号，不受筛选影响。"),
+              node("p", "总余额按筛选结果统计，跳过已禁用或查询失败的账号。"),
+              node("p", "只合并相同订阅周期的月度用量。活动、企业额度和次数卡单列。"),
+              node("p", "刷新额度会查询所有可用账号。"),
             ),
           false,
           "ghost",
@@ -1319,7 +1361,7 @@
             ),
           );
         }
-        if (!enabled.length) return notice("暂无启用账号", "禁用期间不刷新额度，也不计入余额。");
+        if (!enabled.length) return notice("暂无启用账号", "启用后可刷新额度。");
         const months = enabled.map(monthly).filter(Boolean);
         const first = months[0];
         const comparable =
@@ -1333,16 +1375,16 @@
           if (enabled.every((x) => x.usage.quota_stale)) {
             const last =
               solo && Number.isFinite(a.usage.balance)
-                ? `上次余额 ${amount(a.usage.balance)} · ${value(a.usage.quota_at)}，未计入汇总。`
-                : "没有可计入汇总的余额。";
+                ? `上次余额 ${amount(a.usage.balance)} · ${value(a.usage.quota_at)}`
+                : "请重新查询。";
             return notice("额度刷新失败", last, true);
           }
           if (months.length) return notice("未返回总余额", separate);
           if (enabled.some((x) => !x.usage.quota_stale && x.usage.quota))
-            return notice("未返回总余额", "额度窗口单独展示，不能据此推算总余额。请查看账号详情。");
+            return notice("未返回总余额", "分项额度见账号详情。");
           if (solo && !canRefresh(a))
             return notice("暂无额度快照", `当前状态：${labels[a.state] || "待确认"}，暂时无法查询。`);
-          return notice("暂无额度快照", "“同步面板”只读取已有数据。点“刷新额度”可查询余额和用量。");
+          return notice("暂无额度快照", "进入面板后自动查询，也可手动刷新。");
         }
         const stat = (label, count, cls) => box("stat", node("small", label), node("strong", count, cls));
         const total = stat(
@@ -1352,7 +1394,7 @@
         );
         const stamp = solo ? `快照 ${value(a.usage.quota_at)}` : "";
         if (!comparable) {
-          const note = months.length ? separate : "无可汇总的月度窗口，其他额度见账号详情。";
+          const note = months.length ? separate : "分项额度见账号详情。";
           summary.append(box("row between", total, box("", node("p", note, "sub"), node("small", stamp))));
           return;
         }
@@ -1360,10 +1402,10 @@
           limit = months.reduce((sum, m) => sum + m.total, 0),
           ratio = used / limit;
         const note = solo
-          ? remaining === null
-            ? "仅返回月度窗口，无法推算总余额。"
-            : "月度窗口与活动奖励分开统计。"
-          : `同一月度窗口 · ${months.length} 个启用账号`;
+          ? first.end
+            ? `重置 ${value(first.end)}`
+            : ""
+          : `同一周期 · ${months.length} 个启用账号`;
         summary.append(
           box(
             "stats",
@@ -1387,11 +1429,8 @@
       function checkinText(a) {
         if (a.disabled) return "账号已禁用";
         if (checked(a)) return "今日已签到";
-        if (a.checkin.date === data.today)
-          return a.checkin.result === "no_campaign"
-            ? "今日无可用签到活动"
-            : labels[a.checkin.result] || "签到未确认";
-        return canClaim(a) ? "今日未签到" : "暂不可签到";
+        if (!canRefresh(a)) return labels[a.state] || "暂不可签到";
+        return labels[activityStatus(a)] || (locked(a) ? "签到未确认" : "待检查活动");
       }
       const quantity = (m) => amount(m.value) + (m.unit === "uses" ? " 次" : m.unit === "%" ? "%" : "");
       function renderActivity(rows, solo) {
@@ -1406,16 +1445,15 @@
             const rewards = (x.usage.quota?.summary || [])
               .filter((m) => /^(bonus|card)_/.test(m.key))
               .map((m) => `${m.label} 剩余 ${quantity(m)}`);
-            const result = x.checkin.date
-              ? `${x.checkin.date} · ${labels[x.checkin.result] || "未验证"}`
-              : "暂无签到记录";
+            const at = value(x.usage.activity?.at);
+            const result = at === "未知" ? checkinText(x) : `${checkinText(x)} · ${at}`;
             const item = box(
               "line row between",
               node("strong", x.label),
               node(
                 "span",
-                solo && !x.disabled && x.checkin.date === data.today
-                  ? `${data.today} · 今日不再重复签到`
+                solo && !x.disabled && locked(x)
+                  ? `${data.today} · ${checked(x) ? "今日已签到" : "为避免重复领取，今日不再提交"}`
                   : result,
                 "sub",
               ),
@@ -1444,6 +1482,8 @@
         toggle.setAttribute("aria-expanded", String(activityOpen));
         toggle.append(node("small", desc));
         const controls = box("row");
+        const ids = enabled.filter((x) => canRefresh(x) && !locked(x)).map((x) => x.id);
+        if (ids.length) controls.append(btn("检查活动", (b) => run("activity", {ids}, b), false, "pill", "sync"));
         if (solo && !data.read_only && canClaim(a))
           controls.append(btn("签到", (b) => claim([a.id], b), false, "pill"));
         controls.append(schedule());
@@ -1470,17 +1510,31 @@
           mark.src = "./doubaowork.png";
           identity.append(mark);
         }
-        const title = `${a.models.length} 个目录模型`;
+        const title = `${a.models.length} 个模型`;
         const subtitle = a.disabled
           ? "已停止调度"
           : solo
             ? "工作模式 · " + title
             : title + " · " + checkinText(a);
-        identity.append(box("", box("row between", node("h3", a.label), badges), node("small", subtitle)));
+        const heading = box("row", node("h3", a.label));
+        if (!ro) {
+          const edit = btn("", (b) => rename(a, b), false, "ghost rename", "edit");
+          edit.title = "重命名";
+          edit.id = "rename-" + a.id;
+          edit.setAttribute("aria-label", "重命名 " + a.label);
+          edit.setAttribute("aria-haspopup", "dialog");
+          heading.append(edit);
+        }
+        identity.append(
+          box(
+            "",
+            box("row between", heading, badges),
+            node("small", (a.alias ? a.id.slice(0, 6).toUpperCase() + " · " : "") + subtitle),
+          ),
+        );
         card.append(identity);
         if (a.state === "cooldown") card.append(node("small", `冷却至 ${value(u.cooldown)}`, "warn"));
-        if (a.state === "quota_exhausted")
-          card.append(node("small", "已暂停调度，刷新额度确认恢复后可用。", "warn"));
+        if (a.state === "quota_exhausted") card.append(node("small", "已暂停调度，请刷新额度。", "warn"));
         if (solo && m) {
           card.append(
             box(
@@ -1495,7 +1549,7 @@
           );
         } else if (!solo) {
           const quota = box("quota");
-          if (a.disabled) quota.append(node("small", "已保留凭证，启用后可重新查询。"));
+          if (a.disabled) quota.append(node("small", "额度查询已暂停"));
           else if (u.quota_stale)
             quota.append(
               node(
@@ -1559,6 +1613,34 @@
         );
         card.append(actions);
         return card;
+      }
+      function rename(a, source) {
+        if (pending || data.read_only) return;
+        const form = node("form", undefined, "row"),
+          input = node("input"),
+          submit = node("button", "保存", "primary");
+        input.type = "text";
+        input.autocomplete = "off";
+        input.value = a.alias || "";
+        input.placeholder = "最多 32 个字，留空恢复默认";
+        input.setAttribute("aria-label", "凭证显示名称");
+        submit.type = "submit";
+        form.append(input, submit);
+        form.onsubmit = (event) => {
+          event.preventDefault();
+          const alias = input.value.trim();
+          if (Array.from(alias).length > 32) {
+            input.setCustomValidity("最多 32 个字");
+            input.reportValidity();
+            return;
+          }
+          get("dialog").close();
+          source.focus({ preventScroll: true });
+          if (alias !== (a.alias || "")) run("rename", { ids: [a.id], alias }, source);
+        };
+        input.oninput = () => input.setCustomValidity("");
+        explain("重命名凭证 · " + a.id.slice(0, 6).toUpperCase(), form);
+        input.focus();
       }
       function accountDetails(a) {
         const u = a.usage,
@@ -1626,7 +1708,7 @@
           choose.id = "catalog";
           choose.setAttribute("aria-label", "选择目录账号");
           for (const x of rows) {
-            const opt = node("option", x.label);
+            const opt = node("option", x.alias ? `${x.label} · ${x.id.slice(0, 6).toUpperCase()}` : x.label);
             opt.value = x.id;
             choose.append(opt);
           }
@@ -1683,7 +1765,8 @@
           visible = a.models.filter((m) => !m.hidden && !m.excluded).length;
         const count =
           visible === order.length ? `共 ${order.length} 个模型` : `显示 ${visible} / ${order.length} 个模型`;
-        pane.append(node("p", `${count} · ${value(a.catalog_at)} 更新 · 隐藏和排序对所有账号生效`, "sub"));
+        const scope = data.accounts.length > 1 ? " · 排序和隐藏对所有账号生效" : "";
+        pane.append(node("p", `${count} · ${value(a.catalog_at)} 更新${scope}`, "sub"));
         let dragging = -1;
         async function move(i, j, source) {
           if (ro || pending || i === j || !order[i] || !order[j]) return;
@@ -1703,7 +1786,7 @@
         }
         const head = box(
           "model heading",
-          ...["排序", "模型 ID", "倍率", "默认推理", "上下文", "操作"].map((x) => node("span", x)),
+          ...["排序", "模型 ID", "倍率", "思考强度", "上下文", "操作"].map((x) => node("span", x)),
         );
         const list = box("list");
         list.setAttribute("role", "list");
@@ -1733,7 +1816,7 @@
           up.setAttribute("aria-label", "上移 " + m.id);
           down.setAttribute("aria-label", "下移 " + m.id);
           const spec = (name, ...content) => box("", node("span", name, "mobile"), ...content);
-          const efforts = box("row", node("span", "推理档位"));
+          const efforts = box("row", node("span", "可选档位"));
           for (const level of m.efforts || [])
             efforts.append(
               node(
@@ -1743,6 +1826,28 @@
               ),
             );
           if (!m.efforts?.length) efforts.append("—");
+          const current = m.override || m.default;
+          let effort = node("span", current || "—", current ? "accent" : "sub");
+          if (!ro && !a.disabled && !m.excluded && m.efforts?.length > 1) {
+            effort = node("select", undefined, m.override ? "custom" : "");
+            effort.id = "effort-" + m.id;
+            effort.title = `当前账号的默认值，调用方可另行指定。模型默认：${m.default}`;
+            effort.setAttribute("aria-label", m.id + " 默认思考强度");
+            for (const level of m.efforts) {
+              const opt = node("option", level);
+              opt.value = level;
+              effort.append(opt);
+            }
+            effort.value = current;
+            const change = (level, source) =>
+              run("effort", { ids: [a.id], model: m.id, effort: level }, source);
+            effort.onchange = () => {
+              const level = effort.value;
+              effort.value = current;
+              change(level === m.default ? "" : level, effort);
+            };
+            if (m.override) efforts.append(btn("跟随模型", (b) => change("", b), false, "ghost"));
+          }
           const params = box(
             "row params sub",
             node("span", `上游键　${m.key || "—"}${m.vision ? " · 图文" : ""}`),
@@ -1798,7 +1903,7 @@
               handle,
               name,
               spec("倍率", node("span", m.multiplier?.replace(/\s*[xX倍]$/, "×") || "—")),
-              spec("默认推理", node("span", m.default || "—", m.default ? "accent" : "sub")),
+              spec("思考强度", effort),
               context,
               visibility,
             ),
@@ -1840,15 +1945,7 @@
           list.append(row);
         });
         updateAll();
-        pane.append(
-          head,
-          list,
-          node(
-            "div",
-            `${a.source || "工作目录"} · 点击模型名看完整参数 · — 表示未提供 · CPA 展示以重新注册后的权限和顺序为准`,
-            "end",
-          ),
-        );
+        pane.append(head, list);
       }
     </script>
   </body>

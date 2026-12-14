@@ -34,14 +34,145 @@ type lastChunkCtx struct {
 // (SSE_ACK, FULL_MSG_NOTIFY, STREAM_MSG_NOTIFY, STREAM_CHUNK, CHUNK_DELTA,
 // SSE_REPLY_END, STREAM_ERROR, gateway-error) into text/reasoning deltas.
 type doubaoEvents struct {
-	buf              []byte
-	blocks           map[string]*trackedBlock
-	lastChunk        *lastChunkCtx
-	conversationID   string
-	ackLocalID       string
-	keepConversation bool
-	finished         bool
-	produced         bool
+	turn           *workTurn
+	acknowledged   bool
+	matchedQueries bool
+	cursor         workCursor
+	queryIndex     uint64
+	buf            []byte
+	blocks         map[string]*trackedBlock
+	lastChunk      *lastChunkCtx
+	finished       bool
+	produced       bool
+}
+
+type ackMetadata struct {
+	ConversationID string `json:"conversation_id"`
+	LocalID        string `json:"local_conversation_id"`
+	Section        string `json:"section_id"`
+	Info           *struct {
+		ConversationID string `json:"conversation_id"`
+		LocalID        string `json:"local_conversation_id"`
+	} `json:"conversation_info"`
+}
+
+type ackQuery struct {
+	Local    string      `json:"local_message_id"`
+	Question string      `json:"question_id"`
+	Index    json.Number `json:"message_index"`
+}
+
+type messagePosition struct {
+	ConversationID string      `json:"conversation_id"`
+	MessageID      string      `json:"message_id"`
+	UserType       int         `json:"user_type"`
+	Section        string      `json:"section_id"`
+	Index          json.Number `json:"index_in_conv"`
+}
+
+func positiveID(s string) uint64 {
+	n, err := strconv.ParseUint(s, 10, 63)
+	if err != nil || strconv.FormatUint(n, 10) != s {
+		return 0
+	}
+	return n
+}
+
+func (p *doubaoEvents) acceptAck(meta *ackMetadata, list []ackQuery) bool {
+	if p.acknowledged || p.produced || p.finished {
+		return false
+	}
+	p.acknowledged = true
+	if meta == nil {
+		meta = &ackMetadata{}
+	}
+	if info := meta.Info; info != nil {
+		if info.ConversationID != "" && info.ConversationID != meta.ConversationID || info.LocalID != "" && meta.LocalID != "" && info.LocalID != meta.LocalID {
+			return false
+		}
+		if meta.LocalID == "" {
+			meta.LocalID = info.LocalID
+		}
+	}
+	p.cursor = workCursor{id: meta.ConversationID, section: meta.Section}
+	t := p.turn
+	if t == nil {
+		return true
+	}
+	if len(list) > 0 {
+		if len(list) != len(t.queries) {
+			return false
+		}
+		seen := make(map[string]bool, len(list))
+		for i, q := range list {
+			if q.Local != t.queries[i] || q.Question == "" || seen[q.Question] {
+				return false
+			}
+			seen[q.Question] = true
+			p.queryIndex = positiveID(q.Index.String())
+		}
+		p.matchedQueries = true
+	}
+	if t.slot == nil || !p.matchedQueries || positiveID(p.cursor.id) == 0 || p.queryIndex <= t.prior.index || meta.LocalID != t.local {
+		return false
+	}
+	if t.prior.id != "" && (p.cursor.id != t.prior.id || p.cursor.section != t.prior.section) {
+		return false
+	}
+	return positiveID(p.cursor.section) != 0 && t.claim(p.cursor.id)
+}
+
+func (p *doubaoEvents) matches(id string) bool {
+	return id == "" || id == p.cursor.id || (id == "0" && p.cursor.id == "")
+}
+
+func (p *doubaoEvents) observePosition(m messagePosition) bool {
+	if !p.matches(m.ConversationID) {
+		return false
+	}
+	if p.turn == nil || p.turn.slot == nil {
+		return true
+	}
+	if m.Section != "" && m.Section != p.cursor.section {
+		return false
+	}
+	if m.UserType == 2 && m.Index != "" {
+		n := positiveID(m.Index.String())
+		if n <= p.queryIndex || n < p.cursor.index {
+			return false
+		}
+		p.cursor.index = n
+	}
+	return true
+}
+
+func invalidCursor() []doubaoEvent {
+	return []doubaoEvent{{Err: &upstreamFailure{Code: "invalid_conversation_ack", Message: "Unconfirmed or conflicting Doubao Work conversation state", Status: 502}}}
+}
+
+// After ReplyFinish, only inert bookkeeping can be idempotent. Never let
+// another end frame change the saved cursor, deliver text or finish twice.
+func (p *doubaoEvents) endTrailer(kind int, data string) bool {
+	if kind < 1 || kind > 3 {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(data), &fields) != nil {
+		return false
+	}
+	for key, raw := range fields {
+		switch key {
+		case "end_type", "msg_finish_attr", "answer_finish_attr", "reply_finish_attr", "packet_monitor_meta":
+		case "conversation_id", "section_id":
+			var id string
+			if json.Unmarshal(raw, &id) != nil || (key == "conversation_id" && id != p.cursor.id) || (key == "section_id" && id != p.cursor.section) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func newDoubaoEvents() *doubaoEvents {
@@ -118,13 +249,17 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 		}
 	}
 	dataStr := strings.Join(dataLines, "\n")
+	switch eventName {
+	case "DOWNLINK_CMD", "AGENT_CMD_CALL", "AGENT_TOOL_CALL", "TOOL_CALL", "COMMAND":
+		return []doubaoEvent{{Err: &upstreamFailure{Code: "unsupported_downlink", Status: 502, Message: "Work device and tool events are not supported"}}}
+	}
 	if eventName == "gateway-error" {
 		return []doubaoEvent{{Err: classifyUpstreamBody(http.StatusBadGateway, []byte(dataStr))}}
 	}
-	if eventName == "SSE_ACK" && (dataStr == "" || p.conversationID != "" || p.produced || p.finished) {
-		p.keepConversation = true
-	}
 	if dataStr == "" {
+		if eventName == "SSE_ACK" {
+			return invalidCursor()
+		}
 		return nil
 	}
 
@@ -136,23 +271,16 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 			HasError     bool   `json:"has_error"`
 			ErrorMessage string `json:"error_message"`
 		} `json:"error_details"`
-		EndType int `json:"end_type"`
-		Finish  struct {
-			Brief string `json:"brief"`
-		} `json:"msg_finish_attr"`
-		AckMeta *struct {
-			ConversationID string `json:"conversation_id"`
-			LocalID        string `json:"local_conversation_id"`
-		} `json:"ack_client_meta"`
-		ConversationID string `json:"conversation_id"`
-		Meta           *struct {
-			ConversationID string `json:"conversation_id"`
-			MessageID      string `json:"message_id"`
-		} `json:"meta"`
-		MessageID string          `json:"message_id"`
-		Message   json.RawMessage `json:"message"`
-		Content   json.RawMessage `json:"content"`
-		PatchOp   []struct {
+		EndType        int              `json:"end_type"`
+		Calls          []chatToolCall   `json:"tool_calls"`
+		AckMeta        *ackMetadata     `json:"ack_client_meta"`
+		Queries        []ackQuery       `json:"query_list"`
+		ConversationID string           `json:"conversation_id"`
+		Meta           *messagePosition `json:"meta"`
+		MessageID      string           `json:"message_id"`
+		Message        json.RawMessage  `json:"message"`
+		Content        json.RawMessage  `json:"content"`
+		PatchOp        []struct {
 			PatchObject int `json:"patch_object"`
 			PatchType   int `json:"patch_type"`
 			PatchValue  struct {
@@ -162,8 +290,8 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 		Text string `json:"text"`
 	}
 	if err := json.Unmarshal([]byte(dataStr), &envelope); err != nil {
-		if eventName == "SSE_ACK" {
-			p.keepConversation = true
+		if eventName == "SSE_ACK" || eventName == "FULL_MSG_NOTIFY" || eventName == "STREAM_MSG_NOTIFY" {
+			return invalidCursor()
 		}
 		if eventName == "CHUNK_DELTA" || eventName == "STREAM_CHUNK" || eventName == "SSE_REPLY_END" {
 			return []doubaoEvent{{Err: &upstreamFailure{Code: "stream_truncated", Status: 502, Message: "invalid upstream event"}}}
@@ -178,54 +306,64 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 	if eventName == "STREAM_ERROR" || envelope.ErrorCode != 0 || envelope.Code != 0 || (envelope.ErrorDetails != nil && envelope.ErrorDetails.HasError) {
 		return append(out, doubaoEvent{Err: classifyUpstreamBody(http.StatusBadGateway, []byte(dataStr))})
 	}
-	// Only a creation ACK can supply a deletion target. Other IDs can veto it.
-	if eventName == "SSE_ACK" {
-		if envelope.AckMeta == nil || envelope.AckMeta.ConversationID == "" {
-			p.keepConversation = true
-		} else {
-			p.conversationID = envelope.AckMeta.ConversationID
-			p.ackLocalID = envelope.AckMeta.LocalID
+	if eventName == "SSE_ACK" && !p.acceptAck(envelope.AckMeta, envelope.Queries) {
+		return invalidCursor()
+	}
+	if !p.matches(envelope.ConversationID) || (envelope.Meta != nil && !p.matches(envelope.Meta.ConversationID)) {
+		return invalidCursor()
+	}
+	if p.turn != nil && p.turn.slot != nil && (!p.acknowledged || p.finished) {
+		switch eventName {
+		case "FULL_MSG_NOTIFY", "STREAM_MSG_NOTIFY", "STREAM_CHUNK", "CHUNK_DELTA":
+			return invalidCursor()
 		}
 	}
-	checkID := func(id string) {
-		if id != "" && id != p.conversationID {
-			p.keepConversation = true
-		}
+	if len(envelope.Calls) > 0 {
+		return []doubaoEvent{{Err: &upstreamFailure{Code: "invalid_tool_call", Status: 502, Message: "Unexpected Work tool call"}}}
 	}
-	checkID(envelope.ConversationID)
-	if envelope.Meta != nil {
-		checkID(envelope.Meta.ConversationID)
-	}
-
 	switch eventName {
 	case "SSE_REPLY_END":
-		if envelope.EndType == 1 && strings.TrimSpace(envelope.Finish.Brief) != "" {
-			if !p.produced {
-				out = append(out, doubaoEvent{Content: envelope.Finish.Brief})
-				p.produced = true
+		if p.finished {
+			if p.endTrailer(envelope.EndType, dataStr) {
+				return nil
 			}
-			p.finished = true
+			return []doubaoEvent{{Err: &upstreamFailure{Code: "conflicting_reply_end", Message: "Conflicting Work end marker after reply finish", Status: 502}}}
 		}
+		if p.turn != nil && p.turn.slot != nil {
+			if !p.acknowledged {
+				return invalidCursor()
+			}
+			if envelope.EndType == 3 && p.cursor.index == 0 {
+				return []doubaoEvent{{Err: &upstreamFailure{Code: "missing_assistant_position", Message: "Work reply finished before assistant position", Status: 502}}}
+			}
+		}
+		// MsgFinish (1) and AnswerFinish (2) do not terminate a reply.
 		if envelope.EndType == 3 {
 			p.finished = true
 			out = append(out, doubaoEvent{Done: true})
 		}
 	case "FULL_MSG_NOTIFY":
 		var msg struct {
-			UserType       int             `json:"user_type"`
-			MessageID      string          `json:"message_id"`
-			ConversationID string          `json:"conversation_id"`
-			ContentBlock   []sseBlock      `json:"content_block"`
-			Content        json.RawMessage `json:"content"`
+			messagePosition
+			ContentBlock []sseBlock      `json:"content_block"`
+			Content      json.RawMessage `json:"content"`
 		}
-		if json.Unmarshal(envelope.Message, &msg) == nil {
-			checkID(msg.ConversationID)
-			if msg.UserType == 2 {
-				blocks := extractBlocks(msg.ContentBlock, msg.Content)
-				out = append(out, p.applyBlocks(msg.MessageID, blocks, 2)...)
-			}
+		if json.Unmarshal(envelope.Message, &msg) != nil || !p.observePosition(msg.messagePosition) {
+			return invalidCursor()
+		}
+		if msg.UserType == 2 {
+			blocks := extractBlocks(msg.ContentBlock, msg.Content)
+			out = append(out, p.applyBlocks(msg.MessageID, blocks, 2)...)
 		}
 	case "STREAM_MSG_NOTIFY":
+		if envelope.Meta != nil {
+			if !p.observePosition(*envelope.Meta) {
+				return invalidCursor()
+			}
+			if envelope.Meta.UserType == 1 {
+				return nil
+			}
+		}
 		msgID := envelope.MessageID
 		if msgID == "" && envelope.Meta != nil {
 			msgID = envelope.Meta.MessageID

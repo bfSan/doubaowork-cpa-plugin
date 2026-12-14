@@ -11,14 +11,18 @@ type openaiUsage struct {
 	TotalTokens      int `json:"total_tokens"`
 }
 
-func buildCompletionResponse(modelName string, chat parsedChatRequest, content, reasoning string) ([]byte, *upstreamFailure) {
-	decoded, err := decodeReply(content, chat)
+func buildCompletionResponse(modelName string, chat parsedChatRequest, content, reasoning string, calls []chatToolCall) ([]byte, *upstreamFailure) {
+	decoded, err := decodeReply(content, chat, calls)
 	if err != nil {
 		if f, ok := err.(*upstreamFailure); ok {
 			return nil, f
 		}
 		return nil, &upstreamFailure{Code: "invalid_response", Message: err.Error(), Status: 502}
 	}
+	return marshalCompletion(modelName, chat, decoded, content, reasoning), nil
+}
+
+func marshalCompletion(modelName string, chat parsedChatRequest, decoded decodedReply, content, reasoning string) []byte {
 	msg := map[string]any{
 		"role":    "assistant",
 		"content": decoded.Content,
@@ -31,7 +35,11 @@ func buildCompletionResponse(modelName string, chat parsedChatRequest, content, 
 		msg["tool_calls"] = decoded.ToolCalls
 		finish = "tool_calls"
 	}
-	promptTokens := estimateTokens(chat.Prompt)
+	promptTokens := chat.promptTokens()
+	if len(decoded.ToolCalls) > 0 {
+		b, _ := json.Marshal(decoded.ToolCalls)
+		content += string(b)
+	}
 	completionTokens := estimateTokens(content + reasoning)
 	payload := map[string]any{
 		"id":      "chatcmpl-" + strings.ReplaceAll(newUUID(), "-", ""),
@@ -50,7 +58,7 @@ func buildCompletionResponse(modelName string, chat parsedChatRequest, content, 
 		},
 	}
 	raw, _ := json.Marshal(payload)
-	return raw, nil
+	return raw
 }
 
 // streamAnswer converts Doubao SSE deltas into OpenAI chat.completion.chunk SSE
@@ -62,25 +70,28 @@ type streamAnswer struct {
 	chat         parsedChatRequest
 	promptTokens int
 
-	mode        string // regular text streams; structured tool batches are atomic
+	calls       []chatToolCall
+	buffered    bool
 	roleSent    bool
 	pendingText strings.Builder
 	totalOut    strings.Builder
+	reasoning   strings.Builder
 	said        bool
 }
 
+func (chat parsedChatRequest) promptTokens() int {
+	data, _ := json.Marshal(chat.Messages)
+	return estimateTokens(string(data) + string(chat.Tools) + string(chat.Choice))
+}
+
 func newStreamAnswer(modelName string, chat parsedChatRequest) *streamAnswer {
-	mode := "text"
-	if chat.ToolsEnabled || chat.Structured {
-		mode = "tool"
-	}
 	return &streamAnswer{
 		id:           "chatcmpl-" + strings.ReplaceAll(newUUID(), "-", ""),
 		created:      nowFunc().Unix(),
 		model:        modelName,
 		chat:         chat,
-		promptTokens: estimateTokens(chat.Prompt),
-		mode:         mode,
+		promptTokens: chat.promptTokens(),
+		buffered:     chat.Structured || chat.Required,
 	}
 }
 
@@ -118,14 +129,14 @@ func (w *streamAnswer) frames(e doubaoEvent) [][]byte {
 	var out [][]byte
 	// Reasoning never contains tool JSON, so emit it immediately in all modes.
 	if e.Reasoning != "" {
-		w.totalOut.WriteString(e.Reasoning)
+		w.reasoning.WriteString(e.Reasoning)
 		out = append(out, w.emitDelta(map[string]any{"reasoning_content": e.Reasoning}))
 	}
 	if e.Content == "" {
 		return out
 	}
 
-	if w.mode == "tool" {
+	if w.buffered {
 		w.pendingText.WriteString(e.Content)
 	} else {
 		w.totalOut.WriteString(e.Content)
@@ -137,10 +148,10 @@ func (w *streamAnswer) frames(e doubaoEvent) [][]byte {
 func (w *streamAnswer) finishFrames() ([][]byte, *upstreamFailure) {
 	var out [][]byte
 	finish := "stop"
-	if w.mode == "tool" {
+	if w.buffered || len(w.calls) > 0 {
 		text := w.pendingText.String()
 		w.pendingText.Reset()
-		decoded, err := decodeReply(text, w.chat)
+		decoded, err := decodeReply(text, w.chat, w.calls)
 		if err != nil {
 			if f, ok := err.(*upstreamFailure); ok {
 				return nil, f
@@ -153,6 +164,8 @@ func (w *streamAnswer) finishFrames() ([][]byte, *upstreamFailure) {
 			delta["content"] = *decoded.Content
 		}
 		if len(decoded.ToolCalls) > 0 {
+			raw, _ := json.Marshal(decoded.ToolCalls)
+			w.totalOut.Write(raw)
 			indexed := make([]map[string]any, 0, len(decoded.ToolCalls))
 			for i, tc := range decoded.ToolCalls {
 				indexed = append(indexed, map[string]any{
@@ -176,7 +189,7 @@ func (w *streamAnswer) finishFrames() ([][]byte, *upstreamFailure) {
 			Status:  502,
 		}
 	}
-	completionTokens := estimateTokens(w.totalOut.String())
+	completionTokens := estimateTokens(w.totalOut.String() + w.reasoning.String())
 	usage := &openaiUsage{
 		PromptTokens:     w.promptTokens,
 		CompletionTokens: completionTokens,

@@ -146,28 +146,22 @@ func parseMenuConfV2(mc menuConfV2) []doubaoModel {
 	var workMode *briefModeItem
 	for i := range mc.ModeList.ItemList {
 		m := &mc.ModeList.ItemList[i]
-		if m.DefaultConversationMode == "office" && len(m.ModelList.ItemList) > 0 {
+		if len(m.ModelList.ItemList) == 0 || (m.AgentMode != 0 && m.AgentMode != defaultAgentMd) {
+			continue
+		}
+		if m.DefaultConversationMode == "office" {
 			workMode = m
 			break
 		}
-	}
-	if workMode == nil {
-		for i := range mc.ModeList.ItemList {
-			m := &mc.ModeList.ItemList[i]
-			if m.AgentMode == 1 && m.DefaultConversationMode == "" && len(m.ModelList.ItemList) > 0 {
-				workMode = m
-				break
-			}
+		// Older catalogs omit the mode name. Agent mode alone is ambiguous.
+		if workMode == nil && m.DefaultConversationMode == "" && m.AgentMode == defaultAgentMd && rawIDString(m.ModeID) == defaultModeID {
+			workMode = m
 		}
 	}
 	if workMode == nil {
 		return nil
 	}
 	modeID := firstNonEmpty(rawIDString(workMode.ModeID), defaultModeID)
-	modeAgent := workMode.AgentMode
-	if modeAgent == 0 {
-		modeAgent = defaultAgentMd
-	}
 	seen := map[string]string{}
 	out := make([]doubaoModel, 0, len(workMode.ModelList.ItemList))
 	for _, item := range workMode.ModelList.ItemList {
@@ -179,6 +173,9 @@ func parseMenuConfV2(mc menuConfV2) []doubaoModel {
 			continue
 		}
 		if len(item.ConversationModeList) > 0 && !containsString(item.ConversationModeList, "office") {
+			continue
+		}
+		if item.AgentMode != nil && *item.AgentMode != 0 && *item.AgentMode != defaultAgentMd {
 			continue
 		}
 		name := firstNonEmpty(item.Name, key)
@@ -194,13 +191,6 @@ func parseMenuConfV2(mc menuConfV2) []doubaoModel {
 		}
 		seen[id] = key
 
-		agentMode := modeAgent
-		if item.AgentMode != nil && *item.AgentMode > 1 {
-			continue
-		}
-		if item.AgentMode != nil && *item.AgentMode != 0 {
-			agentMode = *item.AgentMode
-		}
 		levels := map[string]int{}
 		var order []string
 		defLevel := 0
@@ -252,7 +242,7 @@ func parseMenuConfV2(mc menuConfV2) []doubaoModel {
 			Key:           key,
 			ItemID:        item.ItemID,
 			ModeID:        modeID,
-			AgentMode:     agentMode,
+			AgentMode:     defaultAgentMd,
 			Context:       ctxLen,
 			ExtraParams:   extra,
 			Levels:        levels,
@@ -553,9 +543,6 @@ func modelInfo(m doubaoModel) pluginapi.ModelInfo {
 		SupportedOutputModalities:  []string{"text"},
 		SupportedGenerationMethods: []string{"chat.completions"},
 	}
-	if m.Vision {
-		info.SupportedInputModalities = append(info.SupportedInputModalities, "image")
-	}
 	if len(m.EffortOrder) > 0 {
 		info.Thinking = &pluginapi.ThinkingSupport{
 			Levels: append([]string(nil), m.EffortOrder...),
@@ -645,11 +632,8 @@ func selectEffort(m doubaoModel, requested string) (string, int, error) {
 	if lv, ok := m.Levels[req]; ok {
 		return req, lv, nil
 	}
-	// If the model has effort levels but the client asked for a standard OpenAI
-	// tier not listed (e.g. "medium" on a model with low/high/max), fall back to
-	// default rather than rejecting unless explicitly unknown.
 	if len(m.Levels) == 0 {
-		return "", 0, nil
+		return "", 0, fmt.Errorf("model %s does not advertise reasoning_effort levels", m.ID)
 	}
 	return "", 0, fmt.Errorf("model %s does not support reasoning_effort %q (available: %s)",
 		m.ID, requested, strings.Join(m.EffortOrder, ", "))

@@ -80,8 +80,10 @@ func registration() any {
 			GitHubRepository: "https://github.com/bfSan/doubaowork-cpa-plugin",
 			Logo:             resourceAssetURL(pluginLogo),
 			ConfigFields: []pluginapi.ConfigField{
-				{Name: "state_dir", Type: pluginapi.ConfigFieldTypeString, Default: "", Description: "Absolute path to a private 0700 directory for settings and check-in receipts."},
-				{Name: "read_only", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Disable sign-in, background tasks, imports and credential changes; allow inference and reads."},
+				{Name: "state_dir", Type: pluginapi.ConfigFieldTypeString, Default: "", Description: "Absolute path to a private 0700 directory for settings, receipts and optional conversation state."},
+				{Name: "persist_conversations", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Resume opt-in Work chats across restarts for 7 days of inactivity. Requires an existing private state_dir."},
+				{Name: "read_only", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Allow metadata queries only. Disable generation, sign-in, imports, background tasks and credential changes."},
+				{Name: "max_prompt_kib", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultPromptKiB, Description: "Serialized prompt limit in KiB, including tools (1-2048). Does not change the model context window."},
 				{
 					Name:        "max_concurrency",
 					Type:        pluginapi.ConfigFieldTypeInteger,
@@ -141,6 +143,9 @@ func handleMethod(method string, raw []byte) (any, error) {
 		return registration(), nil
 	case "plugin.quiesce", "plugin.shutdown":
 		stopWorker()
+		if method == "plugin.shutdown" {
+			forgetConversations("")
+		}
 		closeAllFlows()
 		return map[string]any{}, nil
 	case "auth.identifier":
@@ -200,8 +205,9 @@ func handleMethod(method string, raw []byte) (any, error) {
 				return nil, pluginabi.NewError("merge_failed", "cannot preserve existing credential", 409)
 			}
 			v.Auth = auth
-			if c, err := readCredential(auth.StorageJSON); err == nil {
-				restoredLogin(c.UID)
+			c, err := readCredential(auth.StorageJSON)
+			if err != nil || restoredLogin(c.UID) != nil {
+				return nil, storageFailure()
 			}
 		}
 		return v, nil

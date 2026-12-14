@@ -23,6 +23,12 @@ class Element {
   close() {
     this.open = false;
   }
+  setCustomValidity(error) {
+    this.error = error;
+  }
+  reportValidity() {
+    return !this.error;
+  }
   replaceChildren(...items) {
     this.children = items;
   }
@@ -75,6 +81,7 @@ const account = {
     { id: ids[1], key: "8", excluded: true },
   ],
   usage: {
+    activity: {status: "available"},
     balance: 140,
     monthly: month,
     quota_at: "2026-01-15T00:00:00Z",
@@ -108,7 +115,7 @@ const state = {
       usage: {},
       checkin: { date: today, result: "checked" },
     },
-    { ...account, id: "paused", label: "Work · PAUSED", state: "quota_exhausted", usage: { balance: 0 } },
+    { ...account, id: "paused", label: "Work · PAUSED", state: "quota_exhausted", usage: { balance: 0, activity: {status: "available"} } },
     {
       ...account,
       id: "off",
@@ -128,6 +135,7 @@ const state = {
   version: "dev",
   settings: { auto: false, hour: 9, hidden: [], order: [ids[0], ids[2], ids[1]] },
   concurrency: 1,
+  max_prompt_kib: 224,
   today,
 };
 const calls = [];
@@ -195,6 +203,16 @@ const ctx = {
     assert.equal(request.method, op === "snapshot" ? "GET" : "POST");
     calls.push({ op, body });
     if (fail === true || fail === op) return { ok: false, status: 503 };
+    if (op === "activity") state.accounts[0].usage.activity = {status: "available"};
+    if (op === "rename") {
+      const a = state.accounts.find((a) => a.id === body.ids[0]);
+      a.alias = body.alias;
+      a.label = a.alias || "Work · " + a.id.toUpperCase();
+    }
+    if (op === "effort") {
+      const a = state.accounts.find((a) => a.id === body.ids[0]);
+      a.models.find((m) => m.id === body.model).override = body.effort;
+    }
     if (op === "settings") {
       state.settings = body.settings;
       for (const a of state.accounts) {
@@ -267,8 +285,10 @@ clearNotice();
 assert.equal(elements.feedback.hidden, true, "success feedback is transient");
 assert.deepEqual(
   calls.map((c) => c.op),
-  ["snapshot"],
+  ["snapshot", "usage", "snapshot"],
 );
+assert.deepEqual(calls[1].body, {ids: ["mock", "other", "paused"]});
+const entryCalls = calls.length;
 assert.equal(cards.children.length, 5);
 assert.match(summary.text(), /140/);
 assert.match(summary.text(), /2 \/ 4 个启用账号/);
@@ -339,7 +359,7 @@ cards.children[1].button("模型").onclick();
 assert.match(models.text(), /doubao-other/);
 assert.equal(focused, models);
 cards.children[0].button("模型").onclick();
-assert.equal(calls.length, 1, "sorting and filters must be local");
+assert.equal(calls.length, entryCalls, "sorting and filters must be local");
 toolbar.button("全部签到").onclick();
 cards.button("签到").onclick();
 cards.button("禁用").onclick();
@@ -347,13 +367,26 @@ const auto = () => activity.find((e) => e.type === "checkbox");
 auto().checked = true;
 await auto().onchange();
 assert.equal(auto().checked, false);
-assert.equal(calls.length, 1, "no writes without consent");
+assert.equal(calls.length, entryCalls, "no writes without consent");
+assert.match(elements.version.textContent, /224 KiB/);
+assert.doesNotMatch(elements.version.textContent, /清理|耗尽/);
+const edit = (id) => cards.find((e) => e.id === "rename-" + id);
+const input = () => info.find((e) => e.type === "text");
+const submitName = () => info.find((e) => e.tag === "form").onsubmit({ preventDefault() {} });
+edit("off").onclick();
+assert.ok(dialog.open);
+assert.equal(focused, input());
+input().value = "测".repeat(33);
+submitName();
+assert.ok(dialog.open && input().error);
+elements.close.onclick();
+assert.equal(calls.length, entryCalls);
 toolbar.button("刷新额度").onclick();
 assert.ok(!view.inert);
 assert.equal(toolbar.button("刷新额度").attrs["aria-busy"], "true");
 activity.button("签到与活动").onclick();
 toolbar.button("刷新额度").onclick();
-assert.equal(calls.length, 2, "no overlapping requests");
+assert.equal(calls.length, entryCalls + 1, "no overlapping requests");
 await settle();
 assert.equal(activity.button("签到与活动").attrs["aria-expanded"], "true");
 assert.deepEqual(calls.at(-2), { op: "usage", body: { ids: ["mock", "other", "paused"] } });
@@ -363,6 +396,51 @@ assert.deepEqual(calls.at(-2), { op: "usage", body: { ids: ["mock"] } });
 models.button("刷新目录").onclick();
 await settle();
 assert.deepEqual(calls.at(-2), { op: "catalog", body: { ids: ["mock"] } });
+edit("off").onclick();
+input().value = "  备用 <img>  ";
+submitName();
+await settle();
+assert.deepEqual(calls.at(-2), { op: "rename", body: { ids: ["off"], alias: "备用 <img>" } });
+assert.equal(focused, edit("off"));
+assert.match(cards.text(), /备用 <img>/);
+assert.match(models.find((e) => e.id === "catalog").text(), /备用 <img>/);
+search.value = "备用";
+search.oninput();
+assert.equal(cards.children.length, 1);
+search.value = "off";
+search.oninput();
+assert.equal(cards.children.length, 1);
+edit("off").onclick();
+assert.equal(input().value, "备用 <img>");
+input().value = "";
+submitName();
+await settle();
+assert.match(cards.text(), /Work · OFF/);
+search.value = "";
+search.oninput();
+const strength = () => models.find((e) => e.id === "effort-" + ids[0]);
+assert.equal(strength().value, "high");
+assert.deepEqual(
+  strength().children.map((o) => o.value),
+  ["high", "max"],
+);
+strength().focus();
+strength().value = "max";
+strength().onchange();
+await settle();
+assert.deepEqual(calls.at(-2), { op: "effort", body: { ids: ["mock"], model: ids[0], effort: "max" } });
+assert.equal(focused, strength());
+assert.equal(strength().value, "max");
+fail = "effort";
+strength().value = "high";
+strength().onchange();
+await settle();
+assert.equal(strength().value, "max");
+fail = false;
+params()[0].button("跟随模型").onclick();
+await settle();
+assert.equal(strength().value, "high");
+assert.equal(calls.at(-2).body.effort, "");
 models.find((e) => e.id === "model-" + ids[0]).onclick();
 models.button("隐藏").focus();
 models.button("隐藏").onclick();
@@ -428,6 +506,8 @@ await settle();
 assert.equal(toolbar.button("全部签到").disabled, true);
 assert.equal(auto().disabled, true);
 assert.equal(cards.button("禁用").disabled, true);
+assert.ok(!cards.flat().some((e) => e.id?.startsWith("rename-")));
+assert.ok(!models.flat().some((e) => e.id?.startsWith("effort-")));
 assert.equal(models.button("隐藏").disabled, true);
 assert.equal(models.button("恢复默认").disabled, true);
 assert.equal(
@@ -458,13 +538,23 @@ assert.equal(summary.button("刷新额度").disabled, false, "read-only still al
 assert.match(summary.text(), /暂无额度快照/);
 assert.doesNotMatch(summary.text(), /未知|0%|总余额 0/);
 assert.equal(meters(summary).length, 0);
-assert.match(activity.text(), /今日无可用签到活动/);
+assert.match(activity.text(), /待检查活动/);
 assert.doesNotMatch(activity.text(), /已签到 0|待签到/);
 assert.ok(!activity.flat().some((e) => e.textContent === "签到"));
 assert.equal(auto().disabled, true);
 assert.equal(cards.button("禁用").disabled, true);
 assert.ok(!models.flat().some((e) => e.draggable || e.ondrop));
 state.read_only = false;
+await load([{ ...solo, usage: {activity: {status: "no_campaign"}} }]);
+assert.match(activity.text(), /当前暂无可签到活动/);
+assert.doesNotMatch(activity.text(), /不再重复/);
+await activity.button("检查活动").onclick();
+assert.equal(calls.at(-2).op, "activity");
+assert.match(activity.text(), /今日可签到/);
+assert.ok(!activity.button("签到").disabled);
+await load([{ ...account, checkin: {date: today, result: "unverified"} }]);
+assert.ok(!activity.flat().some((e) => e.textContent === "签到"));
+assert.match(activity.text(), /未验证/);
 await load([{ ...solo, usage: { monthly: month } }]);
 assert.equal(meters(summary)[0].value, 0.25);
 assert.match(summary.text(), /未返回/);
@@ -523,7 +613,28 @@ sync.onclick();
 await settle();
 assert.match(cards.text(), /尚未接入/);
 assert.ok(toolbar.hidden && summary.hidden && models.hidden);
+assert.doesNotMatch(html, /原生工具接管|识别并确认|预览工具声明|待确认授权|配置连接器|个人 MCP|兼容模式|id="native"/);
+assert.ok(calls.every(({op}) => !["native", "preview", "discover", "connector"].includes(op)));
+console.log("PASS: no tool switch, preview, binding or connector requests");
+async function enter(accounts) {
+  vm.runInContext("epoch++; data = null;", ctx);
+  state.accounts = accounts;
+  secret.value = "example";
+  const start = calls.length;
+  await connection.onsubmit({preventDefault() {}});
+  return calls.slice(start);
+}
+fail = "usage";
+assert.deepEqual((await enter([account])).map((c) => c.op), ["snapshot", "usage"]);
+assert.match(summary.text(), /140/);
+assert.match(message.textContent, /503/);
+fail = false;
+assert.equal((await enter([{...account, state: "cooldown"}])).length, 1);
+const batches = await enter(Array.from({length:41}, (_,i) => ({...account, id:"mock"+i})));
+assert.deepEqual(batches.map((c) => c.op), ["snapshot", "usage", "usage", "snapshot"]);
+assert.deepEqual(batches.slice(1,3).map((c) => c.body.ids.length), [40,1]);
+console.log("PASS: refresh on entry, retained snapshot after failure, cooldown, batch limit, no automatic claim");
 assert.ok(!html.includes("localStorage") && !html.includes("innerHTML"));
 console.log(
-  "PASS: host/OS theme, solo and multi, quota windows, filters, consent, model details and order, read-only and feedback",
+  "PASS: host/OS theme, solo and multi, quota windows, filters, consent, rename, effort, model details and order, read-only and feedback",
 );

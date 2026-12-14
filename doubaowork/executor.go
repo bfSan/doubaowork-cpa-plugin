@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -13,7 +12,6 @@ import (
 )
 
 const chatCompletionPath = "/chat/completion"
-const deleteConvPath = "/im/conversation/batch_del_user_conv"
 
 type credentialGate struct {
 	cond   *sync.Cond
@@ -46,18 +44,21 @@ func acquire(id string) func() {
 }
 
 type requestPlan struct {
-	Chat                parsedChatRequest
-	Model               doubaoModel
-	ModelName           string
-	EffortLevel         int
-	Credential          credential
-	AuthKey             string
-	LocalConversationID string
-	ReadOnly            bool
+	Chat        parsedChatRequest
+	Model       doubaoModel
+	ModelName   string
+	EffortLevel int
+	Credential  credential
+	AuthKey     string
+	Turn        *workTurn
+	epoch       uint64
 }
 
 func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPlan, error) {
 	var plan requestPlan
+	conversations.Lock()
+	epoch := conversations.epoch
+	conversations.Unlock()
 	c, err := readCredential(req.StorageJSON)
 	if err != nil {
 		return plan, pluginabi.NewError("invalid_auth", "invalid Doubao Work credential", http.StatusUnauthorized)
@@ -76,6 +77,9 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 	if err != nil {
 		return plan, pluginabi.NewError("invalid_request", err.Error(), http.StatusBadRequest)
 	}
+	if err := validateWorkContext(req, chat); err != nil {
+		return plan, err
+	}
 	m, ok := findModel(sender, c, modelName)
 	if !ok {
 		if err := guardQuota(c); err != nil {
@@ -83,34 +87,32 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 		}
 		return plan, pluginabi.NewError("unknown_model", "model unavailable for this account", 400)
 	}
-	_, level, err := selectEffort(m, chat.ReasoningEffort)
+	effort := chat.ReasoningEffort
+	if effort == "" {
+		effort = policySnapshot().effort(accountKey(c.UID), m)
+	}
+	_, level, err := selectEffort(m, effort)
 	if err != nil {
 		return plan, pluginabi.NewError("invalid_request", err.Error(), http.StatusBadRequest)
 	}
-	if chat.HasImageInput {
-		if !m.Vision {
-			return plan, pluginabi.NewError("unsupported_input", "image support is not confirmed for this model", 400)
-		}
-		chat.Images, err = prepareImages(req.Payload, c, sender)
-		if err != nil {
-			return plan, err
-		}
-	}
 	return requestPlan{
-		Chat:                chat,
-		Model:               m,
-		ModelName:           modelName,
-		EffortLevel:         level,
-		Credential:          c,
-		AuthKey:             c.UID,
-		LocalConversationID: "local_" + strings.ReplaceAll(newUUID(), "-", ""),
-		ReadOnly:            getConfig().ReadOnly,
+		Chat:        chat,
+		Model:       m,
+		ModelName:   modelName,
+		EffortLevel: level,
+		Credential:  c,
+		AuthKey:     c.UID,
+		Turn:        newWorkTurn(chat),
+		epoch:       epoch,
 	}, nil
 }
 
 func (p requestPlan) httpRequest() (pluginapi.HTTPRequest, error) {
+	if !p.Turn.active() {
+		return pluginapi.HTTPRequest{}, storageFailure()
+	}
 	now := nowFunc()
-	body, err := buildUpstreamBody(p.Credential, p.Chat, p.Model, p.EffortLevel, now.UnixMilli(), p.LocalConversationID)
+	body, err := buildUpstreamBody(p.Credential, p.Chat, p.Model, p.EffortLevel, now.UnixMilli(), p.Turn)
 	if err != nil {
 		return pluginapi.HTTPRequest{}, pluginabi.NewError("invalid_request", err.Error(), http.StatusBadRequest)
 	}
@@ -127,35 +129,30 @@ func (p requestPlan) httpRequest() (pluginapi.HTTPRequest, error) {
 	}, nil
 }
 
-// The caller has validated the entire reply. Never retry a deletion or turn a
-// failed cleanup into a failed completion (which could replay the generation).
-func (p requestPlan) cleanupConversation(sender httpSender, events *doubaoEvents) {
-	if p.ReadOnly || getConfig().ReadOnly || events.keepConversation || !events.finished || !events.produced ||
-		p.LocalConversationID == "" || (events.ackLocalID != "" && events.ackLocalID != p.LocalConversationID) {
-		return
+// Acquire both the account limit and the conversation lease.
+func beginRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPlan, func(), error) {
+	plan, err := prepareRequest(req, sender)
+	if err != nil {
+		return requestPlan{}, nil, err
 	}
-	id := events.conversationID
-	n, err := strconv.ParseUint(id, 10, 64)
-	if err != nil || n == 0 || strconv.FormatUint(n, 10) != id || guardSession(p.Credential) != nil {
-		return
+	release := acquire(plan.AuthKey)
+	if err = guardQuota(plan.Credential); err == nil {
+		err = plan.bind(req)
 	}
-	_, _ = postWebJSON(sender, p.Credential, deleteConvPath, map[string]any{
-		"cmd": 4171, "conversation_type": 3, "conversation_id_list": []string{id},
-	}, nowFunc())
+	if err != nil {
+		release()
+		return requestPlan{}, nil, err
+	}
+	return plan, func() { plan.Turn.release(); release() }, nil
 }
 
 // execute serves one non-streaming OpenAI chat completion.
 func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.ExecutorResponse, error) {
-	plan, err := prepareRequest(req, sender)
+	plan, release, err := beginRequest(req, sender)
 	if err != nil {
 		return pluginapi.ExecutorResponse{}, err
 	}
-	release := acquire(plan.AuthKey)
 	defer release()
-	if err := guardQuota(plan.Credential); err != nil {
-		return pluginapi.ExecutorResponse{}, err
-	}
-
 	httpReq, err := plan.httpRequest()
 	if err != nil {
 		return pluginapi.ExecutorResponse{}, err
@@ -172,6 +169,7 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 	}
 
 	parser := newDoubaoEvents()
+	parser.turn = plan.Turn
 	events := append(parser.feed(resp.Body), parser.flush()...)
 
 	var content strings.Builder
@@ -190,11 +188,13 @@ func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.Execut
 	if !parser.produced || strings.TrimSpace(content.String()) == "" {
 		return pluginapi.ExecutorResponse{}, pluginabi.NewError("empty_stream", "Doubao Work returned no reply content", http.StatusBadGateway)
 	}
-	payload, failure := buildCompletionResponse(plan.ModelName, plan.Chat, content.String(), reasoning.String())
+	payload, failure := buildCompletionResponse(plan.ModelName, plan.Chat, content.String(), reasoning.String(), nil)
 	if failure != nil {
 		return pluginapi.ExecutorResponse{}, decisionError(failure)
 	}
-	plan.cleanupConversation(sender, parser)
+	if err := plan.commit(parser, content.String()); err != nil {
+		return pluginapi.ExecutorResponse{}, err
+	}
 	return pluginapi.ExecutorResponse{
 		Payload: payload,
 		Headers: http.Header{"Content-Type": {"application/json"}},
@@ -291,7 +291,6 @@ type streamPump struct {
 	source string
 	target string
 	plan   requestPlan
-	sender httpSender
 	parser *doubaoEvents
 	writer *streamAnswer
 }
@@ -333,8 +332,10 @@ func (p *streamPump) finish() {
 			return
 		}
 	}
-	// Closing the host stream also releases its request-scoped HTTP callback.
-	p.plan.cleanupConversation(p.sender, p.parser)
+	if err := p.plan.commit(p.parser, p.writer.totalOut.String()); err != nil {
+		closeStreamErrHook(p.target, err.Error(), err)
+		return
+	}
 	closeStreamHook(p.target, "")
 }
 
@@ -342,15 +343,7 @@ func (p *streamPump) run() {
 	for {
 		r, err := readStreamChunk(p.source)
 		if err != nil {
-			p.parser.keepConversation = true
-			if len(r.Payload) > 0 && !p.deliver(p.parser.feed(r.Payload)) {
-				return
-			}
-			if p.parser.finished {
-				p.finish()
-			} else {
-				closeStreamErrHook(p.target, "Doubao Work stream failed", truncated())
-			}
+			closeStreamErrHook(p.target, "Doubao Work stream failed", truncated())
 			return
 		}
 		if !p.deliver(p.parser.feed(r.Payload)) {
@@ -370,13 +363,8 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 	if streamID == "" {
 		return nil, pluginabi.NewError("invalid_request", "stream ID required", http.StatusBadRequest)
 	}
-	plan, err := prepareRequest(req, sender)
+	plan, release, err := beginRequest(req, sender)
 	if err != nil {
-		return nil, err
-	}
-	release := acquire(plan.AuthKey)
-	if err := guardQuota(plan.Credential); err != nil {
-		release()
 		return nil, err
 	}
 	response, err := openHTTPStream(plan, callbackID)
@@ -401,6 +389,7 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 	}
 
 	parser := newDoubaoEvents()
+	parser.turn = plan.Turn
 	writer := newStreamAnswer(plan.ModelName, plan.Chat)
 
 	var pending []doubaoEvent
@@ -409,15 +398,6 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 	for attempt := 0; attempt < 16 && !hasContentOrErr; attempt++ {
 		r, readErr := readStreamChunk(response.StreamID)
 		if readErr != nil {
-			parser.keepConversation = true
-			if len(r.Payload) > 0 {
-				pending = append(pending, parser.feed(r.Payload)...)
-			}
-			if parser.finished {
-				pending = append(pending, parser.flush()...)
-				sourceDone = true
-				break
-			}
 			closeHostStreamHook(response.StreamID)
 			release()
 			return nil, pluginabi.NewError("transport_error", "Doubao Work upstream stream failed", http.StatusServiceUnavailable)
@@ -448,7 +428,6 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
 		source: response.StreamID,
 		target: streamID,
 		plan:   plan,
-		sender: sender,
 		parser: parser,
 		writer: writer,
 	}

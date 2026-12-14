@@ -22,5 +22,7 @@ doubaowork-*.json
 *.bak
 *.tmp
 .doubaowork-state/
+work-sessions/
+work-sessions.initialized
 __pycache__/
 *.pyc

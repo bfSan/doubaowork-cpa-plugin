@@ -105,6 +105,96 @@ func TestNoAccountMutationOrSecretsInPanel(t *testing.T) {
 		t.Fatal("explicit enable destroyed metadata")
 	}
 }
+func TestAccountPreferences(t *testing.T) {
+	dir := testStore(t)
+	c := testCredential()
+	other := c
+	other.UID = "second-fixture"
+	cred, _ := json.Marshal(c)
+	second, _ := json.Marshal(other)
+	var disabled map[string]any
+	_ = json.Unmarshal(second, &disabled)
+	disabled["disabled"] = true
+	second, _ = json.Marshal(disabled)
+	files := map[string][]byte{"one.json": cred, "two.json": second}
+	ctl := testControl(t, files)
+	post := func(status int, action string, ids []string, args map[string]string) {
+		t.Helper()
+		cmd := map[string]any{"ids": ids}
+		for k, v := range args {
+			cmd[k] = v
+		}
+		b, _ := json.Marshal(cmd)
+		r := ctl.manage(pluginapi.ManagementRequest{Method: "POST", Path: managementRoot + action, Body: b})
+		if r.StatusCode != status {
+			t.Fatalf("%s: got %d, want %d", action, r.StatusCode, status)
+		}
+	}
+	one, two := []string{accountKey(c.UID)}, []string{accountKey(other.UID)}
+	name := map[string]string{"alias": "  团队 <A>  "}
+	for _, invalid := range []string{strings.Repeat("名", 33), "a\nb", "a\u202eb"} {
+		post(400, "rename", one, map[string]string{"alias": invalid})
+	}
+	post(400, "rename", one, nil)
+	post(400, "rename", []string{one[0], two[0]}, name)
+	post(404, "rename", []string{"absent"}, name)
+	post(200, "rename", two, name)
+	pref := map[string]string{"model": "doubao-auto", "effort": "high"}
+	post(409, "effort", one, pref)
+	storeList(c.UID, fallbackModels())
+	post(400, "effort", one, map[string]string{"model": "doubao-auto", "effort": "max"})
+	post(200, "effort", one, pref)
+	if err := loadJournal(dir); err != nil {
+		t.Fatal(err)
+	}
+	a, b := accountView(localAccount{c: c, raw: cred}), accountView(localAccount{c: other, raw: second})
+	if a["alias"] != "" || b["label"] != "团队 <A>" || b["disabled"] != true || len(files) != 2 || string(files["one.json"]) != string(cred) || string(files["two.json"]) != string(second) {
+		t.Fatal("alias changed credentials, leaked across accounts or failed to persist")
+	}
+	if a["models"].([]map[string]any)[0]["override"] != "high" || policySnapshot().effort(two[0], fallbackModels()[0]) != "" {
+		t.Fatal("effort scope")
+	}
+	check := func(requested string, want int) {
+		t.Helper()
+		input := []byte(fmt.Sprintf(`{"store":true,"session_id":%q,"messages":[{"role":"user","content":"fixture"}],"reasoning_effort":%q}`, newUUID(), requested))
+		plan, release, err := beginRequest(pluginapi.ExecutorRequest{StorageJSON: cred, Model: "doubao-auto", Payload: input, AuthID: "fixture", Metadata: map[string]any{pluginapi.CallerScopeMetadataKey: "scope"}}, nil)
+		if release != nil {
+			defer release()
+		}
+		if want == 0 && err != nil {
+			return
+		}
+		if err != nil || want == 0 || plan.EffortLevel != want {
+			t.Fatalf("effort %q: got %d, want %d (%v)", requested, plan.EffortLevel, want, err)
+		}
+		wire, err := plan.httpRequest()
+		if err != nil || !strings.Contains(string(wire.Body), fmt.Sprintf(`"reasoning_effort":%d`, want)) || strings.Count(string(wire.Body), fmt.Sprintf(`"reasoning_effort":"%d"`, want)) != 2 || !strings.Contains(string(wire.Body), `"conversation_init_ext"`) || !strings.Contains(string(wire.Body), `"total_window_size":"256000"`) {
+			t.Fatal("wrong work effort or window")
+		}
+	}
+	check("", 5)
+	check("low", 3)
+	check("max", 0)
+	updated := fallbackModels()
+	delete(updated[0].Levels, "high")
+	storeList(c.UID, updated)
+	check("", 4)
+	storeList(c.UID, fallbackModels())
+	post(200, "effort", one, map[string]string{"model": "doubao-auto", "effort": ""})
+	check("", 4)
+	post(200, "rename", two, map[string]string{"alias": ""})
+	if !strings.HasPrefix(accountView(localAccount{c: other, raw: second})["label"].(string), "Work · ") {
+		t.Fatal("reset alias")
+	}
+	if err := configure([]byte("state_dir: " + dir + "\nread_only: true")); err != nil {
+		t.Fatal(err)
+	}
+	post(403, "rename", one, name)
+	post(403, "effort", one, pref)
+}
+
+const openLanding = `{"code":0,"data":{"chosen_type":3,"landing_cards":[{"title":"Daily","card_id":"one","card_code":"live","card_style":1,"campaign_group_code":"today-v7","buttons":[{"interaction_type":"2","button_id":"tap","content":"签到"}]}]}}`
+
 func TestCheckinReservationScheduleAndRestart(t *testing.T) {
 	dir := testStore(t)
 	c := testCredential()
@@ -115,6 +205,9 @@ func TestCheckinReservationScheduleAndRestart(t *testing.T) {
 	now := time.Now().In(shanghai).AddDate(0, 0, -2)
 	now = time.Date(now.Year(), now.Month(), now.Day(), 9, 1, 0, 0, shanghai).UTC()
 	ctl.sender = fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if strings.Contains(req.URL, landingPath) {
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(openLanding)}, nil
+		}
 		if !strings.Contains(req.URL, checkinPath) {
 			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{}}`)}, nil
 		}
@@ -188,12 +281,86 @@ func TestNoFalseCheckinSuccess(t *testing.T) {
 		c := testCredential()
 		c.UID = fmt.Sprint("check-", i)
 		b, _ := json.Marshal(c)
-		got := claim(localAccount{raw: b, c: c}, fakeSender(func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		got := claim(localAccount{raw: b, c: c}, fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.Contains(req.URL, landingPath) {
+				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(openLanding)}, nil
+			}
 			return pluginapi.HTTPResponse{StatusCode: tc.status, Body: []byte(tc.body)}, nil
 		}), time.Now())
 		if got != tc.expect {
 			t.Fatalf("%d: %s", i, got)
 		}
+	}
+}
+func TestActivityBeforeClaim(t *testing.T) {
+	testStore(t)
+	c := testCredential()
+	raw, _ := json.Marshal(c)
+	a := localAccount{raw: raw, c: c}
+	now := time.Now()
+	if err := updatePolicy(func(j *journal) bool {
+		j.Checkins[a.key()] = checkinRecord{workDate(now), "no_campaign"}
+		j.Settings.Auto = true
+		j.Settings.Hour = 0
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	landing := `{"code":0,"data":{"chosen_type":0}}`
+	reads, sent := 0, 0
+	sender := fakeSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if strings.Contains(r.URL, landingPath) {
+			reads++
+			if string(r.Body) != "{}" {
+				t.Fatal("injected trigger")
+			}
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(landing)}, nil
+		}
+		if strings.Contains(r.URL, checkinPath) {
+			sent++
+			if string(r.Body) != `{"scene":"today-v7"}` {
+				t.Fatal("stale activity")
+			}
+		}
+		return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":"200","data":{"checked_in":true,"reward_status":"4"}}`)}, nil
+	})
+	ctl := testControl(t, map[string][]byte{"sample.json": raw})
+	ctl.sender = sender
+	runDue(ctl, now, nil)
+	if reads != 0 {
+		t.Fatal("automatic replay of legacy absence")
+	}
+	if claim(a, sender, now) != "no_campaign" || sent != 0 {
+		t.Fatal("wrong activity")
+	}
+	landing = openLanding
+	if s, _ := readActivity(a, sender, now); s != "available" || sent != 0 {
+		t.Fatal("check must not claim")
+	}
+	for range 2 {
+		if claim(a, sender, now) != "reward_failed" || sent != 1 {
+			t.Fatal("replayed failed reward or did not recover")
+		}
+	}
+	for input, want := range map[string]string{
+		`{"code":"0","data":{"chosen_type":"1","main_page_info":{"title":"Daily","buttons":[{"button_type":2,"content":"go"}]}}}`:       "available",
+		`{"code":0,"data":{"chosen_type":2,"complete_page_info":{"title":"Done"}}}`:                                                     "already",
+		`{"code":0,"data":{"chosen_type":3,"landing_cards":[{"card_id":"1","title":"Done","card_code":"auto_checkin","CardStyle":2}]}}`: "already",
+		strings.Replace(openLanding, `"interaction_type":"2"`, `"interaction_type":1`, 1):                                               "no_campaign",
+		strings.Replace(openLanding, `"content":"签到"`, `"content":" "`, 1):                                                              "activity_unknown",
+		strings.Replace(openLanding, `"button_id":"tap"`, `"button_id":""`, 1):                                                          "activity_unknown",
+		strings.Replace(openLanding, `"interaction_type":"2"`, `"interaction_type":2,"disabled":true`, 1):                               "no_campaign",
+		strings.Replace(openLanding, `"chosen_type":3`, `"chosen_type":3,"need_retry":true`, 1):                                         "activity_unknown",
+		strings.Replace(openLanding, "today-v7", "https://invalid", 1):                                                                  "activity_unknown",
+		`{"code":0,"data":{}}`: "activity_unknown",
+	} {
+		if got, scene := parseActivity([]byte(input)); got != want || scene != "" {
+			t.Fatalf("%s %s %s", input, got, scene)
+		}
+	}
+	a.c.InstallID = ""
+	if s, _ := readActivity(a, sender, now); s != "client_required" || reads != 3 {
+		t.Fatal("login type")
 	}
 }
 func TestPanelMonthlyUsage(t *testing.T) {
