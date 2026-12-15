@@ -952,7 +952,9 @@ func cleanupNativeConversation(sender httpSender, c credential, convID, localCon
 	sequence := newUUID()
 	now := nowFunc()
 	endpoint := webHost + deleteConvPath + "?" + c.webQueryParams().Encode()
-	headers := c.webHeaders(endpoint, map[string]string{"Content-Type": "application/json"}, now)
+	// Doubao's IM gateway (/im/*) rejects plain application/json and charset=utf-8
+	// with status_code 712012002 ("不支持编码类型"); it requires encoding=utf-8.
+	headers := c.webHeaders(endpoint, map[string]string{"Content-Type": "application/json; encoding=utf-8"}, now)
 	if csrf := c.csrfToken(); csrf != "" {
 		headers.Set("X-Tt-Passport-Csrf-Token", csrf)
 	}

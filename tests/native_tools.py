@@ -118,6 +118,7 @@ class NativeWorkStub:
 
             if path == "/im/conversation/batch_del_user_conv":
                 self.ops.append("batch_del_user_conv")
+                assert http_h.headers.get("Content-Type") == "application/json; encoding=utf-8", http_h.headers.get("Content-Type")
                 assert body["channel"] == 2 and body["version"] == "1" and body["cmd"] == 4171, body
                 seq = body["sequence_id"]
                 assert isinstance(seq, str) and len(seq) == 36, body

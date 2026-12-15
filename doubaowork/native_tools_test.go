@@ -730,9 +730,9 @@ func TestNativeAutoDeleteLifecycleAndSafety(t *testing.T) {
 		t.Fatalf("step 1b failed: err=%v payload=%s", err, string(r1b.Payload))
 	}
 	env.mu.Lock()
-	if len(env.deletes) != 1 || !validNativeDeleteRequest(env.deletes[0].Body, "38000000000000777") {
+	if len(env.deletes) != 1 || env.deletes[0].Headers.Get("Content-Type") != "application/json; encoding=utf-8" || !validNativeDeleteRequest(env.deletes[0].Body, "38000000000000777") {
 		env.mu.Unlock()
-		t.Fatalf("expected valid delete for 38000000000000777, got %d reqs", len(env.deletes))
+		t.Fatalf("expected valid delete with encoding=utf-8 for 38000000000000777, got %d reqs", len(env.deletes))
 	}
 	env.mu.Unlock()
 
