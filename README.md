@@ -123,6 +123,26 @@ python3 scripts/package.py
 
 脚本再次执行检查，构建 C 共享库并验证 ABI，按白名单输出私有包 `dist/<commit前12位>/doubaowork_<版本>_linux_amd64.zip`，同目录包含 `.zip.sha256` 和离线目录记录 `catalog.json`。版本唯一来源为 `doubaowork/assets/omc.json`。包内有库、资源、说明、来源、许可证及 `SHA256SUMS`。不上传商店或公开 Release。
 
+### 版本与 Tag
+
+- Tag 名必须是 `v<omc.json plugin_version>`，例如 `v0.3.0-rc.3`。Tag 当前版本只指向 **递增 `plugin_version` 的提交**，后续修复或文档提交沿用同一版本，不重复打 Tag。
+- 每个版本创建 annotated tag：`git tag -a v<版本> <commit> -m "doubaowork <版本>"`。Tag 只放在 `main` 的已发布版本提交上；历史实验分支不补 Tag。
+- 发布顺序：先在 `doubaowork/assets/omc.json` 更新 `plugin_version`，验证并打包，再创建 Tag，最后推送 `git push github main` 与 `git push github v<版本>`；同步 `origin`（`cpa` 服务器仓库）后，用 `git ls-remote --tags github` 和 `origin` 核对 tag 指向。
+- Tag 仅作版本索引，不附公开二进制或公开 GitHub Release；制品哈希以 `catalog.json` 与包的 `SHA256SUMS` 为准。
+
+当前 `main` 的版本 Tag：
+
+| Tag | 提交 | 说明 |
+|---|---|---|
+| `v0.3.0-rc.3` | `255003d` | 原生工具、自动清理及 IM 删除修复；当前线上版本 |
+| `v0.3.0-rc.2` | `a15c9e7` | native_tools 会话自动清理 |
+| `v0.3.0-rc.1` | `300bc31` | 纯 HTTPS 原生工具通道与 agents_md |
+| `v0.2.0-rc.4` | `6cba30f` | 原生 Work 聊天与加密续聊 |
+| `v0.1.0-rc.2` | `91176c2` | 清理会话并整合账号面板 |
+| `v0.1.0-rc.1` | `2c4618d` | 拒绝不完整响应与历史 |
+
+`0.1.0-dev.1` 是开发快照，不作为发布 Tag；`0.1.0-rc.3` 至 `0.1.0-rc.5` 只存在于历史实验分支，不在 `main` 发布线上，不补 Tag。
+
 ```sh
 # 先到上面的 dist 目录校验外层，再在全新的私有目录解压，校验每一个条目
 sha256sum -c *.zip.sha256
