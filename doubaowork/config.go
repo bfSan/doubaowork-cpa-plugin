@@ -23,10 +23,14 @@ type config struct {
 	PersistConversations bool   `yaml:"persist_conversations"`
 	// NativeTools enables Doubao Work's native runtime_type=2 connector tool
 	// bridge and agents_md instruction channel for agent clients (e.g. DSH).
-	NativeTools         bool   `yaml:"native_tools"`
-	BridgeConnectorName string `yaml:"bridge_connector_name"`
-	BridgeConnectorID   string `yaml:"bridge_connector_id"`
-	ToolTurnTimeoutSec  int    `yaml:"tool_turn_timeout_sec"`
+	NativeTools bool `yaml:"native_tools"`
+	// AutoDeleteConversations controls whether native_tools automatically
+	// deletes each newly created Doubao Work conversation when its turn ends
+	// (unless the caller explicitly requests store:true). Defaults to true.
+	AutoDeleteConversations *bool  `yaml:"auto_delete_conversations"`
+	BridgeConnectorName     string `yaml:"bridge_connector_name"`
+	BridgeConnectorID       string `yaml:"bridge_connector_id"`
+	ToolTurnTimeoutSec      int    `yaml:"tool_turn_timeout_sec"`
 	// UTF-8 size of the serialized history and tools, not the model's token window.
 	MaxPromptKiB int `yaml:"max_prompt_kib"`
 	// MaxConcurrency bounds simultaneous chat requests per credential.
@@ -55,6 +59,10 @@ func defaults() config {
 		BridgeConnectorName: defaultBridgeName,
 		ToolTurnTimeoutSec:  defaultToolTurnTimeout,
 	}
+}
+
+func (c config) autoDeleteNative() bool {
+	return c.AutoDeleteConversations == nil || *c.AutoDeleteConversations
 }
 
 func getConfig() config {
@@ -150,7 +158,7 @@ func configure(raw []byte) error {
 	if v != conversations.vault {
 		conversations.vault.close()
 	}
-	if reset || old.NativeTools != c.NativeTools || old.BridgeConnectorName != c.BridgeConnectorName || old.BridgeConnectorID != c.BridgeConnectorID {
+	if reset || old.NativeTools != c.NativeTools || old.autoDeleteNative() != c.autoDeleteNative() || old.BridgeConnectorName != c.BridgeConnectorName || old.BridgeConnectorID != c.BridgeConnectorID {
 		conversations.epoch++
 		resetNativeSessions()
 	}

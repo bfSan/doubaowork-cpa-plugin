@@ -29,6 +29,7 @@ const (
 	toolLocalUploadPath    = "/alice/office/tool_local/upload_tool_call_result"
 	toolLocalCmdResultPath = "/alice/office/tool_local/upload_command_result"
 	asyncChunkStreamPath   = "/chat/async/chunk_stream"
+	deleteConvPath         = "/im/conversation/batch_del_user_conv"
 
 	maxNativeCallsPerTurn      = 64
 	maxBuiltinToolRejections   = 6
@@ -310,6 +311,7 @@ var nativeSessions = struct {
 	byCallID     map[string]*liveToolSession
 	retiredCalls map[string]time.Time
 	history      map[[32]byte]nativeCursorEntry
+	cleanupWG    sync.WaitGroup
 }{
 	all:          map[*liveToolSession]struct{}{},
 	byCallID:     map[string]*liveToolSession{},
@@ -338,6 +340,7 @@ func closeAllNativeSessions() {
 	for _, s := range list {
 		s.close()
 	}
+	nativeSessions.cleanupWG.Wait()
 }
 
 func reapNativeSessions(now time.Time) {
@@ -519,10 +522,16 @@ type nativeBuildResult struct {
 	sandboxID    string
 	connectorID  string
 	useTools     bool
+	autoDelete   bool
 	declared     map[string]chatToolDef
 	priorCursor  workCursor
 	sysDigest    [32]byte
 	nonSystem    []normalizedMessage
+}
+
+func shouldAutoDeleteNative(chat parsedChatRequest) bool {
+	cfg := getConfig()
+	return cfg.autoDeleteNative() && !cfg.ReadOnly && !chat.StoreTrue
 }
 
 func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel, effortLevel int, connectorID string, images []vision.UploadedImage, now time.Time) (nativeBuildResult, error) {
@@ -534,6 +543,7 @@ func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel
 
 	mcpTools, declared := buildNativeMCPTools(chat)
 	useTools := len(mcpTools) > 0 && connectorID != ""
+	autoDelete := shouldAutoDeleteNative(chat)
 
 	var priorCursor workCursor
 	var promptText string
@@ -544,9 +554,12 @@ func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel
 		promptText = nonSystem[lastIdx].Content
 		if lastIdx > 0 {
 			prefixKey := nativeHistoryKey(c.UID, m.Key, sysDigest, nonSystem[:lastIdx])
-			if cur, ok := lookupNativeCursor(prefixKey, now); ok {
-				priorCursor = cur
-			} else {
+			if !autoDelete {
+				if cur, ok := lookupNativeCursor(prefixKey, now); ok {
+					priorCursor = cur
+				}
+			}
+			if priorCursor.id == "" {
 				priorTranscript = formatPriorTranscript(nonSystem[:lastIdx])
 			}
 		}
@@ -766,6 +779,7 @@ func buildNativeAgentRequest(c credential, chat parsedChatRequest, m doubaoModel
 		sandboxID:   sandboxID,
 		connectorID: connectorID,
 		useTools:    useTools,
+		autoDelete:  autoDelete,
 		declared:    declared,
 		priorCursor: priorCursor,
 		sysDigest:   sysDigest,
@@ -785,6 +799,9 @@ type liveToolSession struct {
 	modelKey       string
 	sandboxID      string
 	connectorID    string
+	autoDelete     bool
+	createdNew     bool
+	localConvID    string
 	cred           credential
 	declaredTools  map[string]chatToolDef
 	namedTool      string
@@ -819,6 +836,9 @@ func newLiveToolSession(c credential, modelKey string, build nativeBuildResult, 
 		modelKey:      modelKey,
 		sandboxID:     build.sandboxID,
 		connectorID:   build.connectorID,
+		autoDelete:    build.autoDelete,
+		createdNew:    build.localConvID != "" && build.priorCursor.id == "",
+		localConvID:   build.localConvID,
 		cred:          c,
 		declaredTools: build.declared,
 		namedTool:     chat.Named,
@@ -876,6 +896,14 @@ func (s *liveToolSession) close() {
 		sideID := s.sideStreamID
 		compID := s.compStreamID
 		activeCall := s.activeCallID
+		autoDelete := s.autoDelete
+		createdNew := s.createdNew
+		localConvID := s.localConvID
+		convID := s.parser.cursor.id
+		ackLocalID := s.parser.ackLocalID
+		keepConv := s.parser.keepConversation
+		acknowledged := s.parser.acknowledged
+		cred := s.cred
 		if s.pauseTimer != nil {
 			s.pauseTimer.Stop()
 			s.pauseTimer = nil
@@ -899,7 +927,86 @@ func (s *liveToolSession) close() {
 		if compID != "" {
 			closeHostStreamHook(compID)
 		}
+		if autoDelete && createdNew {
+			cleanupNativeConversation(backgroundSender{}, cred, convID, localConvID, ackLocalID, keepConv, acknowledged)
+		}
 	})
+}
+
+// cleanupNativeConversation deletes a single newly created Doubao Work
+// conversation via IM command 4171 after its turn finishes or terminates.
+// Never retries, never deletes reused or conflicting IDs, and never alters
+// the client's completion outcome.
+func cleanupNativeConversation(sender httpSender, c credential, convID, localConvID, ackLocalID string, keepConv, acknowledged bool) {
+	if !acknowledged && convID == "" {
+		return
+	}
+	result := "skipped"
+	defer func() { observeCleanup(c.UID, result) }()
+	if getConfig().ReadOnly || keepConv || localConvID == "" || (ackLocalID != "" && ackLocalID != localConvID) {
+		return
+	}
+	if positiveID(convID) == 0 || guardSession(c) != nil {
+		return
+	}
+	sequence := newUUID()
+	now := nowFunc()
+	endpoint := webHost + deleteConvPath + "?" + c.webQueryParams().Encode()
+	headers := c.webHeaders(endpoint, map[string]string{"Content-Type": "application/json"}, now)
+	if csrf := c.csrfToken(); csrf != "" {
+		headers.Set("X-Tt-Passport-Csrf-Token", csrf)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"channel":     2,
+		"version":     "1",
+		"sequence_id": sequence,
+		"cmd":         4171,
+		"uplink_body": map[string]any{
+			"batch_delete_user_conversation_uplink_body": map[string]any{
+				"conversation_id":   []string{convID},
+				"conversation_type": 3,
+				"delete_all":        false,
+			},
+		},
+	})
+	if err != nil {
+		result = "request_failed"
+		return
+	}
+	resp, err := sender.Do(pluginapi.HTTPRequest{
+		Method:  http.MethodPost,
+		URL:     endpoint,
+		Headers: headers,
+		Body:    payload,
+	})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		result = "request_failed"
+		return
+	}
+	result = cleanupReceipt(resp.Body, sequence, convID)
+}
+
+func cleanupReceipt(raw []byte, sequence, id string) string {
+	var reply struct {
+		Status   json.Number `json:"status_code"`
+		Sequence string      `json:"sequence_id"`
+		Body     struct {
+			Delete struct {
+				Result map[string]*bool `json:"result"`
+			} `json:"batch_delete_user_conversation_downlink_body"`
+		} `json:"downlink_body"`
+	}
+	if json.Unmarshal(raw, &reply) != nil || reply.Status == "" || (reply.Sequence != "" && reply.Sequence != sequence) {
+		return "unconfirmed"
+	}
+	accepted := reply.Body.Delete.Result[id]
+	if reply.Status != "0" || (accepted != nil && !*accepted) {
+		return "rejected"
+	}
+	if accepted == nil {
+		return "unconfirmed"
+	}
+	return "confirmed"
 }
 
 func (s *liveToolSession) pushCompEvent(ev doubaoEvent) bool {
@@ -1786,7 +1893,9 @@ func executeNative(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.
 			s.close()
 			return pluginapi.ExecutorResponse{}, pluginabi.NewError("empty_stream", "Doubao Work returned no reply content", http.StatusBadGateway)
 		}
-		plan.commitHistory(s, nonSystem, sysDigest, content.String())
+		if !s.autoDelete {
+			plan.commitHistory(s, nonSystem, sysDigest, content.String())
+		}
 		s.close()
 	}
 
@@ -1831,8 +1940,13 @@ func executeNativeStream(req pluginapi.ExecutorRequest, callbackID, streamID str
 		return nil, err
 	}
 
+	nativeSessions.cleanupWG.Add(1)
 	go func() {
-		defer release()
+		defer nativeSessions.cleanupWG.Done()
+		var releaseOnce sync.Once
+		doneRelease := func() { releaseOnce.Do(release) }
+		defer doneRelease()
+
 		writer := newStreamAnswer(plan.ModelName, plan.Chat)
 		emit := func(frames [][]byte) error {
 			for _, f := range frames {
@@ -1847,8 +1961,9 @@ func executeNativeStream(req pluginapi.ExecutorRequest, callbackID, streamID str
 			return emit(writer.frames(ev))
 		})
 		if runErr != nil {
-			s.close()
 			closeStreamErrHook(streamID, runErr.Error(), runErr)
+			doneRelease()
+			s.close()
 			return
 		}
 		if toolCall != nil {
@@ -1864,22 +1979,25 @@ func executeNativeStream(req pluginapi.ExecutorRequest, callbackID, streamID str
 		}
 		frames, failure := writer.finishFrames()
 		if failure != nil {
-			s.close()
 			closeStreamErrHook(streamID, failure.Message, decisionError(failure))
+			doneRelease()
+			s.close()
 			return
 		}
-		if toolCall == nil {
+		if toolCall == nil && !s.autoDelete {
 			plan.commitHistory(s, nonSystem, sysDigest, writer.totalOut.String())
 		}
 		if err := emit(frames); err != nil {
-			s.close()
 			closeStreamHook(streamID, err.Error())
+			doneRelease()
+			s.close()
 			return
 		}
+		closeStreamHook(streamID, "")
+		doneRelease()
 		if toolCall == nil {
 			s.close()
 		}
-		closeStreamHook(streamID, "")
 	}()
 
 	return map[string]any{"headers": http.Header{"Content-Type": {"text/event-stream; charset=utf-8"}}}, nil

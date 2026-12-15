@@ -48,6 +48,7 @@ type parsedChatRequest struct {
 	Current             int // first new query; parallel tool results form a single batch
 	SessionID           string
 	NoStore             bool
+	StoreTrue           bool
 	MaxTokens           int
 	MaxCompletionTokens int
 	Tools               json.RawMessage
@@ -189,7 +190,7 @@ func parseChatRequest(raw []byte) (parsedChatRequest, error) {
 		jsonSchema = in.ResponseFormat.JSONSchema.Schema
 	}
 	chat := parsedChatRequest{
-		Messages: conversation, Current: current, SessionID: in.SessionID, NoStore: in.Store == "false",
+		Messages: conversation, Current: current, SessionID: in.SessionID, NoStore: in.Store == "false", StoreTrue: in.Store == "true",
 		MaxTokens: in.MaxTokens, MaxCompletionTokens: in.MaxCompletionTokens,
 		Tools: in.Tools, ToolDefs: tools, Choice: in.ToolChoice, Parallel: in.ParallelToolCalls,
 		Required: toolChoiceReq || toolChoiceName != "", Named: toolChoiceName,

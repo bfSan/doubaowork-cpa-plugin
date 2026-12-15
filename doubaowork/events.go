@@ -34,16 +34,18 @@ type lastChunkCtx struct {
 // (SSE_ACK, FULL_MSG_NOTIFY, STREAM_MSG_NOTIFY, STREAM_CHUNK, CHUNK_DELTA,
 // SSE_REPLY_END, STREAM_ERROR, gateway-error) into text/reasoning deltas.
 type doubaoEvents struct {
-	turn           *workTurn
-	acknowledged   bool
-	matchedQueries bool
-	cursor         workCursor
-	queryIndex     uint64
-	buf            []byte
-	blocks         map[string]*trackedBlock
-	lastChunk      *lastChunkCtx
-	finished       bool
-	produced       bool
+	turn             *workTurn
+	acknowledged     bool
+	matchedQueries   bool
+	cursor           workCursor
+	ackLocalID       string
+	keepConversation bool
+	queryIndex       uint64
+	buf              []byte
+	blocks           map[string]*trackedBlock
+	lastChunk        *lastChunkCtx
+	finished         bool
+	produced         bool
 }
 
 type ackMetadata struct {
@@ -80,6 +82,7 @@ func positiveID(s string) uint64 {
 
 func (p *doubaoEvents) acceptAck(meta *ackMetadata, list []ackQuery) bool {
 	if p.acknowledged || p.produced || p.finished {
+		p.keepConversation = true
 		return false
 	}
 	p.acknowledged = true
@@ -88,6 +91,7 @@ func (p *doubaoEvents) acceptAck(meta *ackMetadata, list []ackQuery) bool {
 	}
 	if info := meta.Info; info != nil {
 		if info.ConversationID != "" && info.ConversationID != meta.ConversationID || info.LocalID != "" && meta.LocalID != "" && info.LocalID != meta.LocalID {
+			p.keepConversation = true
 			return false
 		}
 		if meta.LocalID == "" {
@@ -95,6 +99,7 @@ func (p *doubaoEvents) acceptAck(meta *ackMetadata, list []ackQuery) bool {
 		}
 	}
 	p.cursor = workCursor{id: meta.ConversationID, section: meta.Section}
+	p.ackLocalID = meta.LocalID
 	t := p.turn
 	if t == nil {
 		return true
@@ -128,6 +133,7 @@ func (p *doubaoEvents) matches(id string) bool {
 
 func (p *doubaoEvents) observePosition(m messagePosition) bool {
 	if !p.matches(m.ConversationID) {
+		p.keepConversation = true
 		return false
 	}
 	if p.turn == nil || p.turn.slot == nil {
@@ -325,6 +331,7 @@ func (p *doubaoEvents) parseData(eventName, dataStr string) []doubaoEvent {
 		return invalidCursor()
 	}
 	if !p.matches(envelope.ConversationID) || (envelope.Meta != nil && !p.matches(envelope.Meta.ConversationID)) {
+		p.keepConversation = true
 		return invalidCursor()
 	}
 	if p.turn != nil && p.turn.slot != nil && (!p.acknowledged || p.finished) {

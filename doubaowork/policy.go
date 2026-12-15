@@ -192,11 +192,20 @@ func applyModelOrder(models []doubaoModel, hide bool) []doubaoModel {
 	return out
 }
 
+type cleanupStats struct {
+	Confirmed     int `json:"confirmed,omitempty"`
+	Unconfirmed   int `json:"unconfirmed,omitempty"`
+	Rejected      int `json:"rejected,omitempty"`
+	RequestFailed int `json:"request_failed,omitempty"`
+	Skipped       int `json:"skipped,omitempty"`
+}
+
 type accountObservation struct {
 	Activity activityView                  `json:"activity"`
 	Balance  *float64                      `json:"balance,omitempty"`
 	Monthly  *monthlyUsage                 `json:"monthly,omitempty"`
 	Quota    *pluginapi.QuotaFetchResponse `json:"quota,omitempty"`
+	Cleanup  *cleanupStats                 `json:"cleanup,omitempty"`
 	At       time.Time                     `json:"quota_at"`
 	Expires  string                        `json:"plan_expires,omitempty"`
 	Stale    bool                          `json:"quota_stale"`
@@ -217,6 +226,34 @@ func observation(uid string) accountObservation {
 	o := accountsRuntime.byKey[key]
 	o.Paused = o.Paused || policySnapshot().Paused[key]
 	return o
+}
+
+func observeCleanup(uid, result string) {
+	if uid == "" {
+		return
+	}
+	key := accountKey(uid)
+	accountsRuntime.Lock()
+	defer accountsRuntime.Unlock()
+	o := accountsRuntime.byKey[key]
+	var next cleanupStats
+	if o.Cleanup != nil {
+		next = *o.Cleanup
+	}
+	switch result {
+	case "confirmed":
+		next.Confirmed++
+	case "unconfirmed":
+		next.Unconfirmed++
+	case "rejected":
+		next.Rejected++
+	case "request_failed":
+		next.RequestFailed++
+	default:
+		next.Skipped++
+	}
+	o.Cleanup = &next
+	accountsRuntime.byKey[key] = o
 }
 
 func observeError(uid string, status int) {
