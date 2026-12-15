@@ -1868,13 +1868,15 @@ func executeNativeStream(req pluginapi.ExecutorRequest, callbackID, streamID str
 			closeStreamErrHook(streamID, failure.Message, decisionError(failure))
 			return
 		}
+		if toolCall == nil {
+			plan.commitHistory(s, nonSystem, sysDigest, writer.totalOut.String())
+		}
 		if err := emit(frames); err != nil {
 			s.close()
 			closeStreamHook(streamID, err.Error())
 			return
 		}
 		if toolCall == nil {
-			plan.commitHistory(s, nonSystem, sysDigest, writer.totalOut.String())
 			s.close()
 		}
 		closeStreamHook(streamID, "")
