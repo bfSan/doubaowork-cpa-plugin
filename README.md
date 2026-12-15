@@ -4,6 +4,15 @@
 
 **与 `omc-doubaowork-oauth` 互斥。** 两者提供同一渠道，不能在一个进程里同时加载。不要把发行包直接解压到生产扫描目录。测试通过只说明列明的场景，不代表已经切换生产。
 
+## 原生工具通道（0.3.0-rc.3，`native_tools`）
+
+在配置中显式开启 `native_tools: true` 后，插件通过纯 HTTPS 原生协议（`runtime_type=2`、`agents_md` 与 `localConnectors[].mcpToolsList`）对接 DSH 等 Agent 客户端，无需运行独立 MCP 进程或桌面客户端：
+
+- **三协议兼容**：支持 `/v1/responses`、`/v1/chat/completions` 与 `/v1/messages`，兼容 `store:false`、无自定义会话 Header、`system`/`developer` 指令及标准 JSON Schema 工具。
+- **跨请求持久双流**：依赖 CPA v8.1.11 `host.http.do_stream` 在“吐出 `tool_call` → 客户端执行 → 回传 `tool_result`”期间保持上游 `/chat/completion` 与 `/alice/office/tool_local/chunk_stream` 不断连，并支持 `FETCH_STREAM` 异步续流。
+- **会话自动清理**：默认 `auto_delete_conversations: true`，每轮对话结束（或异常中断/超时关闭）后自动调用 `/im/conversation/batch_del_user_conv`（`Content-Type: application/json; encoding=utf-8`）清理本次新建的单个会话（显式传 `store:true` 时保留）。
+- **边界防护**：自动发现或创建占位连接器（默认 `CPA Tool Bridge`），自动拒绝豆包自带的 `Bash`/`Read` 等非声明工具与高风险系统命令。
+
 ## 给其他客户端调用（0.2.0-rc.4）
 
 **状态：rc.4 是纯聊天候选。跨重启续聊仅通过合成上游验证，未以真实账号验收。** Work 是云端工作会话，不是通用模型 API。首轮 `store:true` 表示同意创建可能在侧栏显示的会话；不要全局注入该字段。保留原账号、模型和思考档位，不模拟工具、不删会话。DSH 默认 Agent 不适用，不能靠丢弃指令、工具或覆盖 `store:false` 来接入。
@@ -145,6 +154,11 @@ plugins:
       max_prompt_kib: 224
       state_dir: /var/lib/cpa/doubaowork
       persist_conversations: true  # 仅在明确启用本地加密续接时添加，默认 false
+      native_tools: false          # 开启纯 HTTPS 原生工具通道（0.3.0-rc.3）
+      auto_delete_conversations: true
+      bridge_connector_name: CPA Tool Bridge
+      bridge_connector_id: ""
+      tool_turn_timeout_sec: 180
       read_only: false
       exclude_models: []
 ```
