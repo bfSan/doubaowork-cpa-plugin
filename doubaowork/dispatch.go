@@ -82,6 +82,10 @@ func registration() any {
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "state_dir", Type: pluginapi.ConfigFieldTypeString, Default: "", Description: "Absolute path to a private 0700 directory for settings, receipts and optional conversation state."},
 				{Name: "persist_conversations", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Resume opt-in Work chats across restarts for 7 days of inactivity. Requires an existing private state_dir."},
+				{Name: "native_tools", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Enable native Doubao Work runtime_type=2 connector tool calling and agents_md instructions for coding agents (e.g. DSH)."},
+				{Name: "bridge_connector_name", Type: pluginapi.ConfigFieldTypeString, Default: defaultBridgeName, Description: "Personal placeholder connector name used to route native tool calls (auto-discovered or created once)."},
+				{Name: "bridge_connector_id", Type: pluginapi.ConfigFieldTypeString, Default: "", Description: "Optional explicit personal connector ID; leave empty to auto-discover by bridge_connector_name."},
+				{Name: "tool_turn_timeout_sec", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultToolTurnTimeout, Description: "Maximum seconds a paused native tool turn waits for caller tool_result submission (15-600)."},
 				{Name: "read_only", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Allow metadata queries only. Disable generation, sign-in, imports, background tasks and credential changes."},
 				{Name: "max_prompt_kib", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultPromptKiB, Description: "Serialized prompt limit in KiB, including tools (1-2048). Does not change the model context window."},
 				{
@@ -143,6 +147,7 @@ func handleMethod(method string, raw []byte) (any, error) {
 		return registration(), nil
 	case "plugin.quiesce", "plugin.shutdown":
 		stopWorker()
+		closeAllNativeSessions()
 		if method == "plugin.shutdown" {
 			forgetConversations("")
 		}

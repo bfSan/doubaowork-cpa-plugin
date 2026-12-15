@@ -11,12 +11,22 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const defaultPromptKiB = 224
+const (
+	defaultPromptKiB         = 224
+	defaultBridgeName        = "CPA Tool Bridge"
+	defaultToolTurnTimeout   = 180
+)
 
 type config struct {
 	StateDir             string `yaml:"state_dir"`
 	ReadOnly             bool   `yaml:"read_only"`
 	PersistConversations bool   `yaml:"persist_conversations"`
+	// NativeTools enables Doubao Work's native runtime_type=2 connector tool
+	// bridge and agents_md instruction channel for agent clients (e.g. DSH).
+	NativeTools         bool   `yaml:"native_tools"`
+	BridgeConnectorName string `yaml:"bridge_connector_name"`
+	BridgeConnectorID   string `yaml:"bridge_connector_id"`
+	ToolTurnTimeoutSec  int    `yaml:"tool_turn_timeout_sec"`
 	// UTF-8 size of the serialized history and tools, not the model's token window.
 	MaxPromptKiB int `yaml:"max_prompt_kib"`
 	// MaxConcurrency bounds simultaneous chat requests per credential.
@@ -39,9 +49,11 @@ var currentConfig = defaults()
 
 func defaults() config {
 	return config{
-		MaxConcurrency: 1,
-		MaxPromptKiB:   defaultPromptKiB,
-		ClientVersion:  defaultClientVersion,
+		MaxConcurrency:      1,
+		MaxPromptKiB:        defaultPromptKiB,
+		ClientVersion:       defaultClientVersion,
+		BridgeConnectorName: defaultBridgeName,
+		ToolTurnTimeoutSec:  defaultToolTurnTimeout,
 	}
 }
 
@@ -67,6 +79,20 @@ func configure(raw []byte) error {
 	}
 	if c.MaxPromptKiB < 1 || c.MaxPromptKiB > 2048 {
 		return fmt.Errorf("invalid doubaowork plugin configuration: max_prompt_kib must be 1-2048")
+	}
+	c.BridgeConnectorName = strings.TrimSpace(c.BridgeConnectorName)
+	if c.BridgeConnectorName == "" {
+		c.BridgeConnectorName = defaultBridgeName
+	}
+	if len(c.BridgeConnectorName) > 128 || strings.ContainsAny(c.BridgeConnectorName, "\r\n\x00") {
+		return fmt.Errorf("invalid doubaowork plugin configuration: invalid bridge_connector_name")
+	}
+	c.BridgeConnectorID = strings.TrimSpace(c.BridgeConnectorID)
+	if c.BridgeConnectorID != "" && !functionCallID.MatchString(c.BridgeConnectorID) {
+		return fmt.Errorf("invalid doubaowork plugin configuration: invalid bridge_connector_id")
+	}
+	if c.ToolTurnTimeoutSec < 15 || c.ToolTurnTimeoutSec > 600 {
+		return fmt.Errorf("invalid doubaowork plugin configuration: tool_turn_timeout_sec must be 15-600")
 	}
 	c.ClientVersion = strings.TrimSpace(c.ClientVersion)
 	if c.ClientVersion == "" || len(c.ClientVersion) > 32 || strings.ContainsAny(c.ClientVersion, "\r\n\t ") {
@@ -124,8 +150,9 @@ func configure(raw []byte) error {
 	if v != conversations.vault {
 		conversations.vault.close()
 	}
-	if reset {
+	if reset || old.NativeTools != c.NativeTools || old.BridgeConnectorName != c.BridgeConnectorName || old.BridgeConnectorID != c.BridgeConnectorID {
 		conversations.epoch++
+		resetNativeSessions()
 	}
 	conversations.vault, conversations.slots = v, slots
 	configMu.Lock()

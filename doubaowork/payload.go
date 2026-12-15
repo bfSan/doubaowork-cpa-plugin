@@ -36,7 +36,11 @@ type normalizedMessage struct {
 }
 
 type responseFormatSpec struct {
-	Type string `json:"type"`
+	Type       string `json:"type"`
+	JSONSchema *struct {
+		Name   string          `json:"name,omitempty"`
+		Schema json.RawMessage `json:"schema,omitempty"`
+	} `json:"json_schema,omitempty"`
 }
 
 type parsedChatRequest struct {
@@ -47,6 +51,7 @@ type parsedChatRequest struct {
 	MaxTokens           int
 	MaxCompletionTokens int
 	Tools               json.RawMessage
+	ToolDefs            []chatToolDef
 	Choice              json.RawMessage
 	Parallel            *bool
 	Functions           map[string][]string
@@ -56,6 +61,8 @@ type parsedChatRequest struct {
 	Stream              bool
 	ReasoningEffort     string
 	Structured          bool
+	JSONObject          bool
+	JSONSchema          json.RawMessage
 	HasImageInput       bool
 }
 
@@ -102,6 +109,7 @@ func parseChatRequest(raw []byte) (parsedChatRequest, error) {
 		return parsedChatRequest{}, errors.New("messages is required")
 	}
 
+	native := getConfig().NativeTools
 	var conversation []normalizedMessage
 	hasImage := false
 	for i, mRaw := range in.Messages {
@@ -111,9 +119,17 @@ func parseChatRequest(raw []byte) (parsedChatRequest, error) {
 		}
 		if img {
 			if i != len(in.Messages)-1 || m.Role != "user" {
-				return parsedChatRequest{}, errors.New("images are only supported on the current user message")
+				if !native {
+					return parsedChatRequest{}, errors.New("images are only supported on the current user message")
+				}
+				if strings.TrimSpace(m.Content) == "" {
+					m.Content = "[image]"
+				} else {
+					m.Content += "\n[image]"
+				}
+			} else {
+				hasImage = true
 			}
-			hasImage = true
 		}
 		conversation = append(conversation, m)
 	}
@@ -151,8 +167,10 @@ func parseChatRequest(raw []byte) (parsedChatRequest, error) {
 	if in.MaxTokens < 0 || in.MaxCompletionTokens < 0 {
 		return parsedChatRequest{}, errors.New("invalid output token limit")
 	}
-	if in.ResponseFormat != nil && in.ResponseFormat.Type != "text" && in.ResponseFormat.Type != "json_object" {
-		return parsedChatRequest{}, errors.New("unsupported response_format; schema enforcement is unavailable")
+	if in.ResponseFormat != nil && in.ResponseFormat.Type != "" && in.ResponseFormat.Type != "text" && in.ResponseFormat.Type != "json_object" {
+		if !native || in.ResponseFormat.Type != "json_schema" {
+			return parsedChatRequest{}, errors.New("unsupported response_format; schema enforcement is unavailable")
+		}
 	}
 	if in.SessionID == "" {
 		in.SessionID = in.SessionAlias
@@ -166,20 +184,27 @@ func parseChatRequest(raw []byte) (parsedChatRequest, error) {
 	if err := validateTurns(conversation, tools, toolChoice, toolChoiceName, toolChoiceReq); err != nil {
 		return parsedChatRequest{}, err
 	}
+	var jsonSchema json.RawMessage
+	if in.ResponseFormat != nil && in.ResponseFormat.Type == "json_schema" && in.ResponseFormat.JSONSchema != nil {
+		jsonSchema = in.ResponseFormat.JSONSchema.Schema
+	}
 	chat := parsedChatRequest{
 		Messages: conversation, Current: current, SessionID: in.SessionID, NoStore: in.Store == "false",
 		MaxTokens: in.MaxTokens, MaxCompletionTokens: in.MaxCompletionTokens,
-		Tools: in.Tools, Choice: in.ToolChoice, Parallel: in.ParallelToolCalls,
+		Tools: in.Tools, ToolDefs: tools, Choice: in.ToolChoice, Parallel: in.ParallelToolCalls,
 		Required: toolChoiceReq || toolChoiceName != "", Named: toolChoiceName,
 		Model:           strings.TrimSpace(in.Model),
 		Stream:          in.Stream,
 		ReasoningEffort: parseReasoningEffortRaw(in.ReasoningEffort),
-		Structured:      in.ResponseFormat != nil && in.ResponseFormat.Type == "json_object",
+		Structured:      in.ResponseFormat != nil && (in.ResponseFormat.Type == "json_object" || in.ResponseFormat.Type == "json_schema"),
+		JSONObject:      in.ResponseFormat != nil && in.ResponseFormat.Type == "json_object",
+		JSONSchema:      jsonSchema,
 		HasImageInput:   hasImage,
 	}
 	if len(tools) == 0 || toolChoice == "none" {
 		// Do not disclose a disabled catalog even if the upstream ignores tool_choice.
 		chat.Tools = nil
+		chat.ToolDefs = nil
 		chat.Choice = nil
 		chat.Parallel = nil
 	} else {
@@ -190,8 +215,11 @@ func parseChatRequest(raw []byte) (parsedChatRequest, error) {
 				Required []string `json:"required"`
 			}
 			f := tool.Function
-			if len(f.Parameters) > 0 && (!objectJSON(string(f.Parameters)) || json.Unmarshal(f.Parameters, &schema) != nil || (schema.Type != "" && schema.Type != "object")) {
-				return parsedChatRequest{}, errors.New("invalid function parameters")
+			trimmedParams := strings.TrimSpace(string(f.Parameters))
+			if trimmedParams != "" && trimmedParams != "null" {
+				if !objectJSON(trimmedParams) || json.Unmarshal(f.Parameters, &schema) != nil || (schema.Type != "" && schema.Type != "object") {
+					return parsedChatRequest{}, errors.New("invalid function parameters")
+				}
 			}
 			chat.Functions[f.Name] = schema.Required
 		}
@@ -416,11 +444,13 @@ func validateStructuredReply(reply decodedReply, chat parsedChatRequest, hasTool
 			Status:  502,
 		}
 	}
-	if _, ok := parsed.(map[string]any); !ok {
-		return decodedReply{}, &upstreamFailure{
-			Code:    "invalid_json_response",
-			Message: "Doubao Work did not return a JSON object",
-			Status:  502,
+	if chat.JSONObject {
+		if _, ok := parsed.(map[string]any); !ok {
+			return decodedReply{}, &upstreamFailure{
+				Code:    "invalid_json_response",
+				Message: "Doubao Work did not return a JSON object",
+				Status:  502,
+			}
 		}
 	}
 	return reply, nil

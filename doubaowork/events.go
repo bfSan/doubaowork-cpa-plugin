@@ -131,6 +131,14 @@ func (p *doubaoEvents) observePosition(m messagePosition) bool {
 		return false
 	}
 	if p.turn == nil || p.turn.slot == nil {
+		if m.Section != "" && p.cursor.section == "" {
+			p.cursor.section = m.Section
+		}
+		if m.UserType == 2 && m.Index != "" {
+			if n := positiveID(m.Index.String()); n > p.cursor.index {
+				p.cursor.index = n
+			}
+		}
 		return true
 	}
 	if m.Section != "" && m.Section != p.cursor.section {
@@ -230,11 +238,7 @@ func nextSSEBoundary(b []byte) (int, int) {
 	return start, end
 }
 
-func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil
-	}
+func splitWorkFrame(raw []byte) (string, string) {
 	eventName := "message"
 	var dataLines []string
 	// Normalize CRLF and bare CR to LF before splitting lines.
@@ -248,7 +252,18 @@ func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
 			dataLines = append(dataLines, strings.TrimSpace(line[5:]))
 		}
 	}
-	dataStr := strings.Join(dataLines, "\n")
+	return eventName, strings.Join(dataLines, "\n")
+}
+
+func (p *doubaoEvents) parseFrame(raw []byte) []doubaoEvent {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	eventName, dataStr := splitWorkFrame(raw)
+	return p.parseData(eventName, dataStr)
+}
+
+func (p *doubaoEvents) parseData(eventName, dataStr string) []doubaoEvent {
 	switch eventName {
 	case "DOWNLINK_CMD", "AGENT_CMD_CALL", "AGENT_TOOL_CALL", "TOOL_CALL", "COMMAND":
 		return []doubaoEvent{{Err: &upstreamFailure{Code: "unsupported_downlink", Status: 502, Message: "Work device and tool events are not supported"}}}

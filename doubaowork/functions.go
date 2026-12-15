@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-var functionName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+var functionName = regexp.MustCompile(`^[a-zA-Z0-9_.:/-]{1,128}$`)
 var functionCallID = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,160}$`)
 
 // Tool calls are response data for this request only. No cross-request

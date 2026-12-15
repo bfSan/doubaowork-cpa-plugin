@@ -124,6 +124,9 @@ func sessionSignal(req pluginapi.ExecutorRequest, bodyID string) (string, error)
 type storageConsent string
 
 func (s *storageConsent) UnmarshalJSON(raw []byte) error {
+	if getConfig().NativeTools && string(raw) == "null" {
+		return nil
+	}
 	if *s != "" || (string(raw) != "true" && string(raw) != "false") {
 		return pluginabiError("invalid_request", "expected a single boolean store value", 400)
 	}

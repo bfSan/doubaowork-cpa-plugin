@@ -148,6 +148,9 @@ func beginRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPlan
 
 // execute serves one non-streaming OpenAI chat completion.
 func execute(req pluginapi.ExecutorRequest, sender httpSender) (pluginapi.ExecutorResponse, error) {
+	if getConfig().NativeTools {
+		return executeNative(req, sender)
+	}
 	plan, release, err := beginRequest(req, sender)
 	if err != nil {
 		return pluginapi.ExecutorResponse{}, err
@@ -362,6 +365,9 @@ func (p *streamPump) run() {
 func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, sender httpSender) (map[string]any, error) {
 	if streamID == "" {
 		return nil, pluginabi.NewError("invalid_request", "stream ID required", http.StatusBadRequest)
+	}
+	if getConfig().NativeTools {
+		return executeNativeStream(req, callbackID, streamID, sender)
 	}
 	plan, release, err := beginRequest(req, sender)
 	if err != nil {

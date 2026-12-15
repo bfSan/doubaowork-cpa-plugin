@@ -234,6 +234,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
             self.send_error(403)
             return
         raw = self.rfile.read(size)
+        if getattr(self.server, "native_handler", None) is not None and not path.endswith("/brief_list"):
+            if self.server.native_handler(self, path, raw):
+                return
         typ = "application/json"
         status = 200
         data = {}
@@ -456,7 +459,7 @@ class Lab:
         )
 
     @contextlib.contextmanager
-    def start(self, tag, provider, library, read_only=False):
+    def start(self, tag, provider, library, read_only=False, extra=None):
         r = self.root / tag
         if library is None:
             RELAY["create"](r, 2, model="ep-synthetic", key=self.fixture.ark_key)
@@ -477,6 +480,8 @@ class Lab:
             pc[provider].update(
                 {"state_dir": str(self.settings), "read_only": read_only}
             )
+            if extra:
+                pc[provider].update(extra)
         if self.key_plugin:
             shutil.copyfile(self.key_plugin, plugins / ("key-model-access" + extension))
             scope = digest("cli-proxy-api:caller-scope:v1\0" + self.limited)
@@ -549,6 +554,8 @@ class Lab:
             cfg = json.loads(conf.read_text())
             cfg["server"]["port"] = self.port
             cfg["requests"]["proxy-url"] = proxy
+            if extra and provider in cfg.get("plugins", {}).get("configs", {}):
+                cfg["plugins"]["configs"][provider].update(extra)
             self.user, self.second = cfg["access"]["api-keys"]
             self.fixture.client_keys = [self.user, self.second]
             for n, k in enumerate(self.fixture.client_keys, 1):

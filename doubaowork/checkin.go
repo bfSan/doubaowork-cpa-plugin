@@ -383,6 +383,7 @@ func startWorker() {
 				return
 			case now := <-ticker.C:
 				expireConversations(now)
+				reapNativeSessions(now)
 				runDue(hostControl(""), now, stop)
 			}
 		}
