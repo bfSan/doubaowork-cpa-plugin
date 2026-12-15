@@ -346,6 +346,25 @@ def run(root):
             st2, raw2 = post_cpa(lab.port, lab.user, "/v1/responses", r2_body)
             assert st2 == 200, (st2, raw2[:400])
             assert b"FINAL_FROM_OPEN_STREAM:ITEM_SEVEN_VALUE" in raw2 and b"response.completed" in raw2, raw2[:600]
+            completed2 = None
+            for block in raw2.decode("utf-8").split("\n\n"):
+                for line in block.splitlines():
+                    if line.startswith("data: "):
+                        try:
+                            ev = json.loads(line[6:])
+                            if ev.get("type") == "response.completed":
+                                completed2 = ev["response"]
+                        except Exception:
+                            pass
+            assert completed2 is not None, raw2[:600]
+            ans2_parts = []
+            for item in completed2.get("output", []):
+                if item.get("type") == "message":
+                    for part in item.get("content", []):
+                        if part.get("type") == "output_text" and part.get("text"):
+                            ans2_parts.append(part["text"])
+            ans2_text = "".join(ans2_parts)
+            assert "FINAL_FROM_OPEN_STREAM:ITEM_SEVEN_VALUE" in ans2_text, completed2
 
             # 3. Follow-up user turn on /v1/responses (NO X-Session-Id) -> automatic conversation_id continuation!
             r3_body = {
@@ -357,7 +376,7 @@ def run(root):
                     {"role": "user", "content": "Lookup item 7"},
                     fn_calls[0],
                     {"type": "function_call_output", "call_id": call_id, "output": "ITEM_SEVEN_VALUE"},
-                    {"role": "assistant", "content": "FINAL_FROM_OPEN_STREAM:ITEM_SEVEN_VALUE"},
+                    {"role": "assistant", "content": ans2_text},
                     {"role": "user", "content": "FOLLOWUP_CHECK"},
                 ],
             }
