@@ -12,6 +12,8 @@ import (
 
 const checkinPath = "/alice/ug/campaign/landing/checkin"
 const landingPath = "/alice/ug/campaign/landing/get"
+const reportPath = "/alice/ug/campaign/landing/report"
+const recordsPath = "/alice/ug/campaign/quota/records/"
 
 var shanghai = time.FixedZone("Asia/Shanghai", 8*60*60)
 
@@ -20,6 +22,7 @@ func workDate(now time.Time) string { return now.In(shanghai).Format("2006-01-02
 type activityView struct {
 	Status string    `json:"status"`
 	At     time.Time `json:"at"`
+	Points int64     `json:"points,omitempty"`
 }
 
 // Only consume explicit check-in actions or receipts, never display text,
@@ -72,7 +75,8 @@ func parseActivity(raw []byte) (string, string) {
 	cards := d.Cards
 	switch d.Chosen {
 	case "0":
-		return "no_campaign", ""
+		// Empty passive landing, unlike an explicit rejection or disabled button.
+		return "startup_ready", ""
 	case "1":
 		cards = []landingCard{d.Main}
 	case "2":
@@ -165,40 +169,117 @@ func activityEligibility(a localAccount, now time.Time) string {
 	return ""
 }
 
-func rememberActivity(a localAccount, now time.Time, status string) {
+func rememberActivity(a localAccount, now time.Time, status string, points int64) {
 	accountsRuntime.Lock()
 	defer accountsRuntime.Unlock()
 	k := a.key()
 	o := accountsRuntime.byKey[k]
 	if !o.Activity.At.After(now) {
-		o.Activity = activityView{status, now}
+		o.Activity = activityView{Status: status, At: now, Points: points}
 		accountsRuntime.byKey[k] = o
 	}
 }
 
-func readActivity(a localAccount, sender httpSender, now time.Time) (status, scene string) {
-	defer func() { rememberActivity(a, now, status) }()
+func campaignCall(a localAccount, sender httpSender, now time.Time, path, body string) ([]byte, string) {
 	if reason := activityEligibility(a, now); reason != "" {
-		return reason, ""
+		return nil, reason
 	}
-	// No cold-start, badge, report or task-trigger parameters on a panel read.
-	req := campaignRequest(a, now, landingPath, []byte(`{}`))
+	req := campaignRequest(a, now, path, []byte(body))
 	if req.Headers.Get("Cookie") == "" {
-		return "reauth_required", ""
+		return nil, "reauth_required"
 	}
 	resp, err := sender.Do(req)
 	if err != nil {
-		return "activity_unknown", ""
+		return nil, "activity_unknown"
 	}
 	f := classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
 	if f.Status == 401 || f.Status == 403 || f.Status == 429 {
 		observeError(a.c.UID, f.Status)
-		return f.Code, ""
+		return nil, f.Code
 	}
 	if resp.StatusCode != 200 {
-		return "activity_unknown", ""
+		return nil, "activity_unknown"
 	}
-	return parseActivity(resp.Body)
+	return resp.Body, ""
+}
+
+type campaignReply struct {
+	Code  json.Number `json:"code"`
+	Error int         `json:"error_code"`
+}
+
+func (r campaignReply) ok() bool { return r.Error == 0 && (r.Code == "0" || r.Code == "200") }
+
+// The signed-in desktop may have received the reward without leaving a landing card.
+func dailyReward(a localAccount, sender httpSender, now time.Time) (int64, string) {
+	raw, failure := campaignCall(a, sender, now, recordsPath, `{"page_size":20,"source_platforms":["pc"]}`)
+	if failure != "" {
+		return 0, failure
+	}
+	var r struct {
+		campaignReply
+		Data struct {
+			More    bool `json:"has_more"`
+			Records []struct {
+				Task     string      `json:"task_code"`
+				Platform string      `json:"source_platform"`
+				Unit     string      `json:"unit"`
+				Amount   json.Number `json:"amount"`
+				At       json.Number `json:"create_time_ms"`
+			} `json:"records"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &r) != nil || !r.ok() || r.Data.Records == nil {
+		return 0, "activity_unknown"
+	}
+	today := workDate(now)
+	covered := !r.Data.More
+	for _, x := range r.Data.Records {
+		ms, err := x.At.Int64()
+		if err != nil || ms < 1e12 {
+			return 0, "activity_unknown"
+		}
+		day := workDate(time.UnixMilli(ms))
+		covered = covered || day < today
+		if day == today && x.Task == "daily_signin" && x.Platform == "pc" && x.Unit == "POINT" {
+			points, err := x.Amount.Int64()
+			if err != nil || points <= 0 {
+				return 0, "activity_unknown"
+			}
+			return points, ""
+		}
+	}
+	// A partial day in the newest-first ledger is not proof of absence.
+	if !covered {
+		return 0, "activity_unknown"
+	}
+	return 0, ""
+}
+
+func readActivity(a localAccount, sender httpSender, now time.Time) (status, scene string) {
+	status, scene, points := inspectActivity(a, sender, now)
+	rememberActivity(a, now, status, points)
+	return status, scene
+}
+
+func inspectActivity(a localAccount, sender httpSender, now time.Time) (string, string, int64) {
+	points, failure := dailyReward(a, sender, now)
+	if failure != "" {
+		return failure, "", 0
+	}
+	if points > 0 {
+		return "already", "", points
+	}
+	if old := policySnapshot().Checkins[a.key()]; old.blocks(workDate(now)) {
+		return old.Result, "", old.Points
+	}
+	// Plain reads must never cause a desktop startup or claim.
+	raw, failure := campaignCall(a, sender, now, landingPath, `{}`)
+	if failure != "" {
+		return failure, "", 0
+	}
+	status, scene := parseActivity(raw)
+	return status, scene, 0
 }
 
 func (r checkinRecord) blocks(date string) bool {
@@ -210,6 +291,38 @@ func claim(a localAccount, sender httpSender, now time.Time) string {
 }
 
 var claiming sync.Map
+
+// Called only after reserving the day's attempt. A startup itself may pay out.
+func startLanding(a localAccount, sender httpSender, now time.Time) (string, string) {
+	raw, failure := campaignCall(a, sender, now, reportPath, `{"event_type":"cold_start","biz_event_name":"cold_start"}`)
+	if failure != "" {
+		return failure, ""
+	}
+	var report campaignReply
+	if json.Unmarshal(raw, &report) != nil || !report.ok() {
+		return "activity_unknown", ""
+	}
+	for _, wait := range []time.Duration{0, 500 * time.Millisecond, time.Second} {
+		time.Sleep(wait)
+		if getConfig().ReadOnly || workDate(nowFunc()) != workDate(now) {
+			return "unverified", ""
+		}
+		raw, failure = campaignCall(a, sender, now, landingPath, `{"scene":"cold_start"}`)
+		if failure != "" {
+			return failure, ""
+		}
+		var r struct {
+			campaignReply
+			Data struct {
+				Retry bool `json:"need_retry"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(raw, &r) != nil || !r.ok() || !r.Data.Retry {
+			return parseActivity(raw)
+		}
+	}
+	return "activity_unknown", ""
+}
 
 func claimActivity(a localAccount, sender httpSender, now time.Time, automatic bool) string {
 	if getConfig().ReadOnly || a.disabled() {
@@ -223,23 +336,13 @@ func claimActivity(a localAccount, sender httpSender, now time.Time, automatic b
 	if old := policySnapshot().Checkins[k]; old.blocks(date) || automatic && old.Date == date {
 		return old.Result
 	}
-	status, scene := readActivity(a, sender, now)
-	if status != "available" && status != "already" {
+	status, scene, points := inspectActivity(a, sender, now)
+	if status != "available" && status != "already" && status != "startup_ready" {
+		rememberActivity(a, now, status, 0)
 		return status
 	}
-	if getConfig().ReadOnly {
+	if getConfig().ReadOnly || workDate(nowFunc()) != date {
 		return "disabled"
-	}
-	if reason := activityEligibility(a, now); reason != "" {
-		return reason
-	}
-	// The currently selected landing action can legitimately have no scene.
-	body, _ := json.Marshal(struct {
-		Scene string `json:"scene,omitempty"`
-	}{scene})
-	req := campaignRequest(a, now, checkinPath, body)
-	if req.Headers.Get("Cookie") == "" {
-		return "reauth_required"
 	}
 	result := "unverified"
 	send := false
@@ -256,50 +359,22 @@ func claimActivity(a localAccount, sender httpSender, now time.Time, automatic b
 		}
 		if status == "already" {
 			result = "already"
-			j.Checkins[k] = checkinRecord{date, result}
-			return true
+		} else {
+			send = true
 		}
-		j.Checkins[k] = checkinRecord{date, result}
-		send = true
+		j.Checkins[k] = checkinRecord{Date: date, Result: result, Points: points}
 		return true
 	})
 	if err != nil {
 		return "state_unavailable"
 	}
 	if !send {
+		rememberActivity(a, now, result, points)
 		return result
 	}
-	resp, err := sender.Do(req)
-	var r struct {
-		Code  json.Number `json:"code"`
-		Error int         `json:"error_code"`
-		Data  struct {
-			Checked bool        `json:"checked_in"`
-			Already bool        `json:"idempotent"`
-			Reward  json.Number `json:"reward_status"`
-		} `json:"data"`
-	}
-	if err == nil {
-		f := classifyUpstream(resp.StatusCode, resp.Headers, resp.Body)
-		if f.Status == 401 || f.Status == 403 || f.Status == 429 {
-			observeError(a.c.UID, f.Status)
-			result = f.Code
-		} else if resp.StatusCode == 200 && json.Unmarshal(resp.Body, &r) == nil && r.Error == 0 {
-			switch {
-			case r.Code == "710010702":
-				result = "no_campaign"
-			case r.Code != "0" && r.Code != "200":
-			case r.Data.Checked && r.Data.Reward == "4":
-				result = "reward_failed"
-			case r.Data.Already:
-				result = "already"
-			case r.Data.Checked:
-				result = "checked"
-			}
-		}
-	}
-	rememberActivity(a, now, result)
-	if result == "unverified" || result == "checked" || result == "already" {
+	result, points = finishCheckin(a, sender, now, automatic, status, scene)
+	rememberActivity(a, now, result, points)
+	if (result == "checked" || result == "already") && activityEligibility(a, now) == "" {
 		_, _ = quotaFetch(pluginapi.QuotaFetchRequest{StorageJSON: a.raw}, sender)
 	}
 	if result == "unverified" {
@@ -309,12 +384,74 @@ func claimActivity(a localAccount, sender httpSender, now time.Time, automatic b
 		if j.Checkins[k].Date != date {
 			return false
 		}
-		j.Checkins[k] = checkinRecord{date, result}
+		j.Checkins[k] = checkinRecord{Date: date, Result: result, Points: points}
 		return true
 	}) != nil {
 		return "unverified"
 	}
 	return result
+}
+
+func finishCheckin(a localAccount, sender httpSender, now time.Time, automatic bool, status, scene string) (string, int64) {
+	if status == "startup_ready" {
+		status, scene = startLanding(a, sender, now)
+		switch status {
+		case "available", "already", "no_campaign", "startup_ready", "activity_unknown":
+		default:
+			return status, 0
+		}
+		// Startup can award points even when the response has no card or a stale button.
+		points, failure := dailyReward(a, sender, now)
+		if points > 0 || status == "already" {
+			return "already", points
+		}
+		if failure != "" || status != "available" {
+			return "unverified", 0
+		}
+	}
+	prefs := policySnapshot().Settings
+	if getConfig().ReadOnly || workDate(nowFunc()) != workDate(now) || automatic && (!prefs.Auto || now.In(shanghai).Hour() < prefs.Hour) {
+		return "unverified", 0
+	}
+	result := submitCheckin(a, sender, now, scene)
+	if result != "unverified" && result != "checked" && result != "already" {
+		return result, 0
+	}
+	points, _ := dailyReward(a, sender, now)
+	if points > 0 && result == "unverified" {
+		result = "already"
+	}
+	return result, points
+}
+
+func submitCheckin(a localAccount, sender httpSender, now time.Time, scene string) string {
+	body, _ := json.Marshal(struct {
+		Scene string `json:"scene,omitempty"`
+	}{scene})
+	raw, failure := campaignCall(a, sender, now, checkinPath, string(body))
+	if failure != "" && failure != "activity_unknown" {
+		return failure
+	}
+	var r struct {
+		campaignReply
+		Data struct {
+			Checked bool        `json:"checked_in"`
+			Already bool        `json:"idempotent"`
+			Reward  json.Number `json:"reward_status"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &r) != nil || !r.ok() {
+		return "unverified"
+	}
+	switch {
+	case r.Data.Checked && r.Data.Reward == "4":
+		return "reward_failed"
+	case r.Data.Already:
+		return "already"
+	case r.Data.Checked:
+		return "checked"
+	}
+	return "unverified"
 }
 
 var timerState struct {
@@ -353,9 +490,9 @@ func runDue(ctl control, now time.Time, stop <-chan struct{}) {
 		if a.entry.Unavailable || a.disabled() || p.Checkins[a.key()].Date >= workDate(now) {
 			continue
 		}
-		// An empty landing is not a receipt. Limit background rechecks, not the manual button.
+		// A passive empty landing must not postpone the scheduled startup.
 		last := observation(a.c.UID).Activity
-		if last.Status != "available" && last.Status != "already" && workDate(last.At) == workDate(now) && now.Sub(last.At) < 30*time.Minute {
+		if last.Status != "available" && last.Status != "already" && last.Status != "startup_ready" && workDate(last.At) == workDate(now) && now.Sub(last.At) < 30*time.Minute {
 			continue
 		}
 		claimActivity(a, ctl.sender, now, true)

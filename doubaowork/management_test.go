@@ -195,6 +195,10 @@ func TestAccountPreferences(t *testing.T) {
 
 const openLanding = `{"code":0,"data":{"chosen_type":3,"landing_cards":[{"title":"Daily","card_id":"one","card_code":"live","card_style":1,"campaign_group_code":"today-v7","buttons":[{"interaction_type":"2","button_id":"tap","content":"签到"}]}]}}`
 
+func emptyLedger() pluginapi.HTTPResponse {
+	return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"code":0,"data":{"records":[],"has_more":false}}`)}
+}
+
 func TestCheckinReservationScheduleAndRestart(t *testing.T) {
 	dir := testStore(t)
 	c := testCredential()
@@ -204,7 +208,13 @@ func TestCheckinReservationScheduleAndRestart(t *testing.T) {
 	var sent atomic.Int32
 	now := time.Now().In(shanghai).AddDate(0, 0, -2)
 	now = time.Date(now.Year(), now.Month(), now.Day(), 9, 1, 0, 0, shanghai).UTC()
+	clock := now
+	nowFunc = func() time.Time { return clock }
+	t.Cleanup(func() { nowFunc = time.Now })
 	ctl.sender = fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if strings.Contains(req.URL, recordsPath) {
+			return emptyLedger(), nil
+		}
 		if strings.Contains(req.URL, landingPath) {
 			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(openLanding)}, nil
 		}
@@ -239,6 +249,7 @@ func TestCheckinReservationScheduleAndRestart(t *testing.T) {
 		t.Fatal("reissued after restart")
 	}
 	later := now.Add(24 * time.Hour)
+	clock = later
 	var wg sync.WaitGroup
 	for range 10 {
 		wg.Go(func() {
@@ -277,11 +288,14 @@ func TestNoFalseCheckinSuccess(t *testing.T) {
 	for i, tc := range []struct {
 		status       int
 		body, expect string
-	}{{200, `{"code":0,"data":{"idempotent":true}}`, "already"}, {200, `{"data":{"checked_in":true}}`, "unverified"}, {500, `{"code":0,"data":{"checked_in":true}}`, "unverified"}, {200, `{"code":710010702}`, "no_campaign"}, {200, `{"code":0,"msg":"已签到"}`, "unverified"}} {
+	}{{200, `{"code":0,"data":{"idempotent":true}}`, "already"}, {200, `{"data":{"checked_in":true}}`, "unverified"}, {500, `{"code":0,"data":{"checked_in":true}}`, "unverified"}, {200, `{"code":710010702}`, "unverified"}, {200, `{"code":0,"msg":"已签到"}`, "unverified"}} {
 		c := testCredential()
 		c.UID = fmt.Sprint("check-", i)
 		b, _ := json.Marshal(c)
 		got := claim(localAccount{raw: b, c: c}, fakeSender(func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.Contains(req.URL, recordsPath) {
+				return emptyLedger(), nil
+			}
 			if strings.Contains(req.URL, landingPath) {
 				return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(openLanding)}, nil
 			}
@@ -299,7 +313,7 @@ func TestActivityBeforeClaim(t *testing.T) {
 	a := localAccount{raw: raw, c: c}
 	now := time.Now()
 	if err := updatePolicy(func(j *journal) bool {
-		j.Checkins[a.key()] = checkinRecord{workDate(now), "no_campaign"}
+		j.Checkins[a.key()] = checkinRecord{Date: workDate(now), Result: "no_campaign"}
 		j.Settings.Auto = true
 		j.Settings.Hour = 0
 		return true
@@ -309,6 +323,12 @@ func TestActivityBeforeClaim(t *testing.T) {
 	landing := `{"code":0,"data":{"chosen_type":0}}`
 	reads, sent := 0, 0
 	sender := fakeSender(func(r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		if strings.Contains(r.URL, recordsPath) {
+			return emptyLedger(), nil
+		}
+		if strings.Contains(r.URL, reportPath) {
+			t.Fatal("unexpected startup")
+		}
 		if strings.Contains(r.URL, landingPath) {
 			reads++
 			if string(r.Body) != "{}" {
@@ -330,7 +350,7 @@ func TestActivityBeforeClaim(t *testing.T) {
 	if reads != 0 {
 		t.Fatal("automatic replay of legacy absence")
 	}
-	if claim(a, sender, now) != "no_campaign" || sent != 0 {
+	if s, _ := readActivity(a, sender, now); s != "startup_ready" || sent != 0 {
 		t.Fatal("wrong activity")
 	}
 	landing = openLanding

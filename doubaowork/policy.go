@@ -26,6 +26,7 @@ type preferences struct {
 type checkinRecord struct {
 	Date   string `json:"date"`
 	Result string `json:"result"`
+	Points int64  `json:"points,omitempty"`
 }
 type journal struct {
 	Settings preferences                  `json:"settings"`

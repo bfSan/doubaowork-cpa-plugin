@@ -901,7 +901,8 @@
         checked: "已签到",
         already: "已领取",
         available: "今日可签到",
-        no_campaign: "当前暂无可签到活动",
+        startup_ready: "暂未查到今日签到记录，可尝试签到",
+        no_campaign: "当前没有可用的签到入口",
         activity_unknown: "暂未识别到活动，请重新检查",
         reward_failed: "已签到，奖励发放失败",
         client_required: "该登录方式不支持签到",
@@ -982,7 +983,7 @@
       const checked = (a) => ["already", "checked"].includes(activityStatus(a));
       const canRefresh = (a) =>
         !a.disabled && ["ready", "quota_exhausted"].includes(a.state);
-      const canClaim = (a) => canRefresh(a) && !locked(a) && activityStatus(a) === "available";
+      const canClaim = (a) => canRefresh(a) && !locked(a) && ["available", "startup_ready"].includes(activityStatus(a));
       const groups = {
         全部: () => true,
         已加载: (a) => a.state === "ready",
@@ -1074,7 +1075,7 @@
             else {
               const results = Object.entries(r);
               const problems = results.filter(
-                ([, s]) => !["ok", "available", "checked", "already", "no_campaign"].includes(s),
+                ([, s]) => !["ok", "available", "startup_ready", "checked", "already", "no_campaign"].includes(s),
               );
               failed = problems.length > 0;
               message = (failed ? problems : results)
@@ -1428,7 +1429,10 @@
       }
       function checkinText(a) {
         if (a.disabled) return "账号已禁用";
-        if (checked(a)) return "今日已签到";
+        if (checked(a)) {
+          const points = (locked(a) && a.checkin.points) || a.usage.activity?.points;
+          return points > 0 ? `今日已签到 · +${amount(points)} 点` : "今日已签到";
+        }
         if (!canRefresh(a)) return labels[a.state] || "暂不可签到";
         return labels[activityStatus(a)] || (locked(a) ? "签到未确认" : "待检查活动");
       }
@@ -1453,7 +1457,7 @@
               node(
                 "span",
                 solo && !x.disabled && locked(x)
-                  ? `${data.today} · ${checked(x) ? "今日已签到" : "为避免重复领取，今日不再提交"}`
+                  ? `${data.today} · ${checked(x) ? checkinText(x) : "为避免重复领取，今日不再提交"}`
                   : result,
                 "sub",
               ),
@@ -1482,7 +1486,7 @@
         toggle.setAttribute("aria-expanded", String(activityOpen));
         toggle.append(node("small", desc));
         const controls = box("row");
-        const ids = enabled.filter((x) => canRefresh(x) && !locked(x)).map((x) => x.id);
+        const ids = enabled.filter((x) => canRefresh(x) && !checked(x)).map((x) => x.id);
         if (ids.length) controls.append(btn("检查活动", (b) => run("activity", {ids}, b), false, "pill", "sync"));
         if (solo && !data.read_only && canClaim(a))
           controls.append(btn("签到", (b) => claim([a.id], b), false, "pill"));

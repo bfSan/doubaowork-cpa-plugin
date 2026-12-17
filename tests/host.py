@@ -262,6 +262,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
             data = {"current_subscription": {"display": {"short_name": "Sample"}}}
         elif path.endswith("/card/list/"):
             data = {"cards": []}
+        elif path.endswith("/campaign/quota/records/"):
+            assert json.loads(raw) == {"page_size": 20, "source_platforms": ["pc"]}
+            data = {"records": [], "has_more": False}
         elif path.endswith("/landing/get"):
             assert json.loads(raw) == {}
             self.server.probes += 1

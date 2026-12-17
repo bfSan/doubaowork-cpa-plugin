@@ -230,6 +230,11 @@ func accountView(a localAccount) map[string]any {
 	if workDate(o.Activity.At) != workDate(nowFunc()) {
 		o.Activity = activityView{}
 	}
+	receipt := j.Checkins[k]
+	// A late official credit supersedes an uncertain local attempt without unlocking it.
+	if o.Activity.Points > 0 && receipt.Date == workDate(o.Activity.At) && receipt.Result != "checked" {
+		receipt.Result, receipt.Points = "already", o.Activity.Points
+	}
 	for _, m := range applyModelOrder(cached.models, false) {
 		models = append(models, map[string]any{
 			"id": m.ID, "name": m.Name, "key": m.Key, "context": m.Context,
@@ -242,7 +247,7 @@ func accountView(a localAccount) map[string]any {
 		"id": k, "label": firstNonEmpty(j.Aliases[k], "Work · "+strings.ToUpper(k[:6])), "alias": j.Aliases[k],
 		"state": state, "disabled": a.disabled(), "expires": expires, "models": models, "source": "brief_list / office",
 		"catalog_at": cached.at, "stale": cached.stale || nowFunc().Sub(cached.at) > modelCacheTTL,
-		"catalog_error": cached.failure, "usage": o, "checkin": j.Checkins[k],
+		"catalog_error": cached.failure, "usage": o, "checkin": receipt,
 	}
 }
 
@@ -431,7 +436,7 @@ func (ctl control) manage(r pluginapi.ManagementRequest) pluginapi.ManagementRes
 		case "usage":
 			if _, err := quotaFetch(pluginapi.QuotaFetchRequest{StorageJSON: a.raw}, ctl.sender); err != nil {
 				results[k] = "quota_unavailable"
-			} else if !policySnapshot().Checkins[k].blocks(workDate(nowFunc())) {
+			} else if old := policySnapshot().Checkins[k]; !old.blocks(workDate(nowFunc())) || old.Points == 0 {
 				readActivity(a, ctl.sender, nowFunc())
 			}
 		case "activity":
